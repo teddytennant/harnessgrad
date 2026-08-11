@@ -24,7 +24,7 @@ uv sync --extra embed
 
 ## Run
 
-The M1 report. Offline, no API key, about seven seconds:
+The M1 report. Offline, no API key, about twelve seconds:
 
 ```
 uv run harnessgrad report attribution
@@ -32,9 +32,12 @@ uv run harnessgrad report attribution
 
 It damages one component at a time in a known-good harness, runs the suite, attributes
 each resulting failure three ways, and scores every arm against the component it knows was
-damaged. The last run: 480 faults planned across 11 mutators, 380 built, 205 of those live
-in the sense that at least one task failed under them, over 15 components and all 10
-component kinds. That produced 241 failure clusters and 394 cluster-task pairs.
+damaged. Every number in this section comes from that command, printed directly or read out
+of its `--json`. It prints its own wall clock too.
+
+The last run: 480 faults planned across 11 mutators, 380 built, 205 of those live in the
+sense that at least one task failed under them, over 15 components and all 10 component
+kinds. That produced 241 failure clusters and 394 cluster-task pairs.
 
 Top-1 accuracy on naming the damaged component:
 
@@ -44,29 +47,43 @@ Top-1 accuracy on naming the damaged component:
 | offline stand-in diagnoser | 47.5% | 41.5% | one call per cluster |
 | counterfactual probe | 84.5% | 82.8% | 9.2 rollout equivalents per cluster |
 
-The probe did not decide all of that. In 34 of the 241 clusters two candidates flipped at
-the identical top rate, so the free prior chose between them, and in 2 more nothing flipped
-at all. Those 36 pairs are wrong 36 times. Over the 358 pairs the probe separated on its
-own the causal arm is 93.0%; the 84.5% above averages the two. The report prints the split
-as its first line.
+The probe did not decide all of the third row. In 34 of the 241 clusters two candidates
+flipped at the identical top rate, so the free prior chose between them, and in 2 more
+nothing flipped at all. Those 36 pairs are wrong 36 times. Over the 358 pairs the probe
+separated on its own the causal arm is 93.0%, and the 84.5% averages the two. The report
+prints that split as its first line and again in the "What settled each blame" table.
 
-The 34 ties are all the same two components, `skill:refund_policy` and
-`subagent:refund_desk`, and the prior picks the wrong one in both directions. Ablating
-either reproduces the same dead span, and the damaged one has lost bytes, so a byte-mass
-prior lands on its intact sibling every time.
+The causal arm's 61 misses are not spread around. It scores seven of the ten component
+kinds perfectly. The misses are four components in two failure modes, and you can read both
+off the causal confusion matrix that the report prints last.
 
-The engine tries to buy its way out of a tie before falling through to the prior: tied
+The 34 ties are all `skill:refund_policy` and `subagent:refund_desk`, wrong in both
+directions, 21 pairs one way and 13 the other. Ablating either kills the same span, so the
+two flip rates come out identical, and the damaged one is the one that lost bytes, so a
+byte-mass prior lands on its intact sibling every time. Every one of those clusters holds a
+single task.
+
+The other 27 misses are every `tool_impl` fault in the run, 0 of 27. A tool implementation
+writes no prompt bytes. In 10 of those clusters that makes the free rule-out call it
+impossible, so it is never a candidate. In the other 17 the fused prior ranks it eighth:
+provenance mass alone would have put it fifth, and the diagnoser call pushes it down.
+Probes are bought in waves of four down that ordering and stop at the first wave that
+reproduces the failure, which in all 17 is the first wave. Zero trials were bought on a
+tool_impl component anywhere in the run. That is not the probe getting an answer wrong, it
+is the probe never being asked the question.
+
+The engine does try to buy its way out of a tie before falling through to the prior: tied
 campaigns are reopened and charged for every seed round the early stop skipped. It changes
-nothing on this run, and it cannot, because the mock is deterministic and every tied
-cluster holds one task. Same 2222 rollout equivalents, same 84.5%. The tie here is not a
-sampling problem, it is two components that this measurement cannot tell apart.
+nothing here, and it cannot, because the mock is deterministic and every tied cluster holds
+one task. Same 2222 rollout equivalents, same 84.5%. The tie is not a sampling problem, it
+is two components this measurement cannot tell apart.
 
 The step column is over the 354 pairs whose failing check is tied to a span at all. The
 probe cleared 81 components across 27 clusters and never cleared the guilty one, counted
 over the 214 clusters where it bought trials on the guilty one at all. The free rule-out
 ("this component contributed no bytes, so it cannot have caused this span") excluded the
-damaged component in 10 of 241 clusters. The spec calls that direction exact. This run says
-it is not.
+damaged component in 10 of 241 clusters, and all 10 are the tool_impl ones above. The spec
+calls that direction exact. This run says it is not.
 
 The other commands:
 
@@ -121,6 +138,21 @@ against the package.
 
 The diagnoser in the reflective arm is a keyword stand-in, not a language model. Read 47.5%
 as a floor for that arm, not as a measurement of any model.
+
+The causal arm needs a tree the failing task passes on, and something has to supply it.
+Ablating a candidate cannot flip a task that already fails, so `DamageProbe` intervenes on
+`reference_harness`, which restores every component to its base ref. The report gets that
+for free, because the campaign built the damage and still has the tree from before it. A
+real training loop has to hand over the last accepted candidate instead, and it has to be
+one the failing task actually passed. Without a passing baseline the intervention is not
+bought at all, it is counted as ineligible, and the arm has nothing measured to rank with.
+
+Two component kinds are a clean zero for this arm as configured. It scores 0 of 27 on
+`tool_impl` and 0 of 21 on `subagent`, which is 48 of its 61 misses. The two zeros have
+different causes, both described above: tool_impl is never a candidate, subagent is a
+candidate the measurement cannot separate from its sibling. Neither number says anything
+about those kinds in general. Both are the sort of blind spot a single headline percentage
+hides.
 
 The suite is small and the trials are few. The mock declares itself deterministic, so seeds
 collapse to one. Every blame in the causal arm has at least one counterfactual behind it,

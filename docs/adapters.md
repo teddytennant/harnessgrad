@@ -77,23 +77,58 @@ produced the response, not a reconstruction of them.
 uv run harnessgrad init ./harness --adapter mymod:bundle
 ```
 
-That injects a known single-component fault and asks whether your provenance actually
-narrows. The failure it exists to catch is an adapter that lists every component in scope
-on every span. That adapter never contradicts anything and quietly turns every gradient
-downstream into whole-harness credit. `degraded` means you did not claim provenance, which
-is honest. `dishonest` fails the command.
+That injects a known single-component fault, runs 14 named checks, and prints each one with
+its state. `degraded` means you did not claim provenance, which is honest. `dishonest` fails
+the command. Run it without `--adapter` to see the same 14 pass against the shipped mock.
 
-It reads the bytes, both ways. Every segment is opened and compared against
-`harness.read(cid)`, so ranges attributed to the wrong component are caught rather than
-assumed right. The prompt is also read for component text that no segment claimed, so an
-adapter that renders a component and leaves it off the mask is caught too, which nothing
-that only inspects the mask can do.
+The first failure it was built for is the adapter that lists every component in scope on
+every span. That one never contradicts anything and quietly turns every gradient downstream
+into whole-harness credit, so several checks ask whether the mask narrows and whether it
+moves when the fault lands. The rest of the file exists because a mask can narrow, move, and
+still be wrong.
 
-Know its limits. Both halves of that comparison are yours: the segments and the
+It reads the bytes, in both directions. `segments_carry_their_component_text` and
+`segments_re_render_after_the_fault` open every segment's byte range in
+`span.request["prompt"]` and compare it against `harness.read(cid)`, so a mask whose ranges
+are exact and whose labels are off by one is caught rather than assumed right. It is not
+comparing component sets or byte counts. Counting bytes passes that adapter, and passes a
+snapshot mask that never re-renders, because both get the right totals for the wrong reason.
+
+`mask_names_everything_it_rendered` reads the other way: it scans the prompt for component
+text that no segment accounts for. That is the check for an adapter whose segments are all
+exact and which simply leaves one component off every mask. Nothing else in the file catches
+it, because it never says anything false. Byte counting cannot, and neither can
+`fault_removes_its_own_bytes`: the fault picks its target by baseline mass, the hidden
+component has none, so the fault always lands somewhere else and the whole fault half of the
+report comes back clean.
+
+### Know its limits
+
+Both halves of every byte comparison come from you: the segments and the
 `request["prompt"]` they index. An adapter that reports a prompt rebuilt from its own mask
-agrees with every check in the file. That is the other reason to put the exact rendered
-text in `span.request["prompt"]` rather than a reconstruction. It also cannot tell a
-renderer that summarizes a component from one that mislabels it, so it condemns both.
+is consistent with itself and passes all 14. That is the other reason to put the exact
+rendered text in `span.request["prompt"]` rather than a reconstruction. Closing it needs the
+prompt to arrive from somewhere the adapter does not control, which the `Environment`
+protocol does not currently offer.
+
+The omission check tests verbatim containment, so a renderer that reflows, templates, or
+summarizes the text it was handed can still drop a component and pass. That is the same
+resolution limit `segments_carry_their_component_text` has in the other direction, which is
+why that one condemns a summarizing renderer rather than trying to grade it: it cannot tell
+a renderer that summarizes a component from one that mislabels it, so it fails both.
+
+`bytes_are_charged_once` is an upper bound on mass and nothing else. Nothing in the file
+puts a lower bound on it. What actually stops a mask that names every component and charges
+each one a single byte is `segments_carry_their_component_text`, which reads those bytes and
+reports that 0% of the component is in them. Mass accounting never sees it.
+
+`tests/env/test_conformance.py` keeps one adapter per failure mode above as a permanent
+fixture, including the reconstructed-prompt one that passes every check. The floor is
+written down rather than assumed away.
+
+```
+uv run pytest tests/env/test_conformance.py -q
+```
 
 ## The cheap path is not the valuable path
 
