@@ -99,6 +99,95 @@ def test_the_campaign_reaches_most_of_the_harness(campaign: M1Result) -> None:
 
 
 # --------------------------------------------------------------------------
+# How many decisions are behind the denominators
+# --------------------------------------------------------------------------
+
+
+def test_the_pair_denominator_is_mostly_the_same_decision_repeated(
+    campaign: M1Result,
+) -> None:
+    """Measured 394 pairs over 241 clustered failures, 23 clusters and 24 situations.
+
+    205 live faults do not buy 205 independent tests. Faults land on 15
+    components and produce 23 distinct failure signatures between them, so the
+    campaign asks 24 distinct (cluster, damaged component) questions and asks
+    some of them dozens of times.
+    """
+    assert campaign.clusters_distinct < campaign.clusters
+    assert campaign.situations >= campaign.clusters_distinct
+    assert campaign.situations == len(
+        {m1.situation_key(r) for r in campaign.results if r.arm == "causal"}
+    )
+    for arm in ARMS:
+        m = campaign.metrics_for(arm)
+        assert m.situations == campaign.situations
+        assert m.situations < m.n_pairs
+
+
+def test_a_situation_scores_once_however_many_faults_produced_it(
+    campaign: M1Result,
+) -> None:
+    """Measured causal 16/24 situations against 333/394 pairs.
+
+    The strict count is recomputed here from the raw rows rather than read off
+    the metrics, because the whole point of the column is that it disagrees with
+    the pair-weighted one and a column that just restated it would be free.
+    """
+    for arm in ARMS:
+        m = campaign.metrics_for(arm)
+        groups: dict[tuple[str, str], list[bool]] = {}
+        for r in campaign.results:
+            if r.arm == arm:
+                groups.setdefault(m1.situation_key(r), []).append(r.component_hit)
+        assert m.situations == len(groups)
+        assert m.situation_hits == sum(1 for hits in groups.values() if all(hits))
+        assert m.situation_mixed == sum(
+            1 for hits in groups.values() if any(hits) and not all(hits)
+        )
+        assert m.situation_accuracy == m.situation_hits / m.situations
+
+
+def test_the_causal_arm_looks_worse_once_the_repeats_are_collapsed(
+    campaign: M1Result,
+) -> None:
+    """Measured causal 66.7% of 24 situations against 84.5% of 394 pairs.
+
+    Which way the gap runs is not fixed: it depends on whether the mutators that
+    fired most often happen to land on situations the arm gets right. On this run
+    they do, so the pair number flatters, and both are printed with their
+    denominators for exactly that reason.
+    """
+    causal = campaign.metrics_for("causal")
+    assert causal.situation_accuracy < causal.component_accuracy
+    assert causal.situation_hits < causal.situations
+
+
+def test_a_situation_answered_both_ways_is_counted_and_not_averaged_away(
+    campaign: M1Result,
+) -> None:
+    """Measured 0 mixed situations structural, 2 reflective, 0 causal.
+
+    Mixed is what tells a reader whether the repeats carry information. Structural
+    and causal answer every recurrence identically, so their extra pairs are
+    copies. The reflective arm splits two situations, and those two count as
+    misses rather than as a fraction, which is the strict reading.
+    """
+    counts = {arm: campaign.metrics_for(arm).situation_mixed for arm in ARMS}
+    assert counts["causal"] == 0
+    assert sum(counts.values()) < campaign.situations
+    for arm in ARMS:
+        m = campaign.metrics_for(arm)
+        assert m.situation_hits + m.situation_mixed <= m.situations
+
+
+def test_the_repeat_structure_is_a_caveat_and_not_a_footnote(campaign: M1Result) -> None:
+    row = next(c for c in campaign.caveats if c.label == "pairs are not decisions")
+    assert str(campaign.situations) in row.detail
+    assert str(campaign.metrics_for("causal").n_pairs) in row.detail
+    assert str(campaign.clusters_distinct) in row.detail
+
+
+# --------------------------------------------------------------------------
 # Localization is a prediction, not a restatement of the injection
 # --------------------------------------------------------------------------
 

@@ -94,10 +94,43 @@ uv run harnessgrad report attribution
 That damages one component at a time in a known-good mock harness, where the effect of each
 fault can be derived from a table without running anything, and scores the three arms
 against it. Every number in this section comes from that command, printed directly or
-derived from its `--json`. The run behind them: 241 clusters, 394 cluster-task pairs, 205
-live faults over 15 components.
+derived from its `--json`. The run behind them: 205 live faults over 15 components,
+producing 241 clustered failures and 394 cluster-task pairs.
 
-Component level, top-1: 38.8% structural, 47.5% reflective, 84.5% causal.
+Those 394 pairs are not 394 independent decisions. The 241 clustered failures carry 23
+distinct cluster ids and 24 distinct (cluster, damaged component) situations, and the
+campaign re-presents each situation once per fault that produced it. To count them
+yourself:
+
+```
+uv run harnessgrad report attribution --json m1.json
+uv run python -c "
+import collections, json
+rows = [r for r in json.load(open('m1.json'))['results'] if r['arm'] == 'causal']
+g = collections.defaultdict(list)
+for r in rows:
+    g[(r['cluster_id'], r['truth_component'])].append(r['blamed'] == r['truth_component'])
+print('clusters ', len({r['cluster_id'] for r in rows}))
+print('situations', len(g))
+print('right     ', sum(1 for v in g.values() if all(v)))
+print('mixed     ', sum(1 for v in g.values() if any(v) and not all(v)))
+"
+```
+
+Component level, top-1, both denominators:
+
+| arm | per situation, n=24 | per pair, n=394 |
+|---|---|---|
+| structural | 16.7% | 38.8% |
+| reflective | 25.0% | 47.5% |
+| causal | 66.7% | 84.5% |
+
+A situation counts as a hit only if the arm named the damaged component every time that
+situation came round. Zero situations come out mixed for structural and causal, two for
+reflective, so on this run the repeats really are the same decision counted again. The
+per-pair column is higher because the two mutators that fired most often,
+`invert_config_bool` and `truncate_description`, produced 195 of the 394 pairs and land on
+situations the arms get right. Neither column is the honest one on its own.
 
 The causal arm ablates a candidate on the reference harness and asks whether that alone
 reproduces the failing step. That question can come out wrong, and does. An earlier round
@@ -122,12 +155,15 @@ was still settled by the free prior, which is a guess with a trial count attache
 
 ### Where the 61 misses are
 
-Seven of the ten component kinds are perfect. The misses are four components, in two modes.
-Both are readable off the causal confusion matrix the report prints last, and both are
-worth understanding before trusting the headline anywhere else.
+61 pairs, and 8 of the 24 situations. Seven of the ten component kinds are perfect. The
+misses are four components, in two modes. Both are readable off the causal confusion matrix
+the report prints last, whose cells count clustered failures rather than pairs and whose
+caption spells out the kind abbreviations in its rows. Both are worth understanding before
+trusting the headline anywhere else.
 
 **A tie the measurement cannot break.** All 34 tie-break pairs are `skill:refund_policy` and
-`subagent:refund_desk`, wrong in both directions. Ablating either kills the same span, so
+`subagent:refund_desk`, wrong in both directions, and they are two of the eight missed
+situations. Ablating either kills the same span, so
 the flip rates come out equal, which is one measurement and not a ranking. The prior then
 picks the one with more provenance bytes, and the damaged component is the one that just
 lost bytes, so it picks the intact sibling all 34 times.
@@ -139,7 +175,7 @@ deterministic, so seeds collapse to one, and every tied cluster holds a single t
 2222 rollout equivalents, same 84.5%. Sampling is not what is wrong here.
 
 **A candidate the probe never reaches.** The other 27 misses are every `tool_impl` fault,
-0 of 27. Tool implementations write no prompt bytes. In 10 clusters the zero-bytes rule-out
+0 of 27, and the other six missed situations. Tool implementations write no prompt bytes. In 10 clusters the zero-bytes rule-out
 therefore declares the damaged component impossible, and those 10 are exactly the rule-out
 violations the report counts. In the other 17 it is a candidate ranked eighth, probes go out
 in waves of `top_k` down the prior, and the first wave reproduces the failure every time, so
@@ -168,5 +204,6 @@ for k in sorted(n):
 ```
 
 The honest reading is that the causal arm is doing real work, the mock is a small
-deterministic suite with mostly single-task clusters, and the arm has two blind spots that
-one averaged percentage hides. The full list of caveats is in the README.
+deterministic suite that asks 24 distinct questions and asks some of them dozens of times,
+and the arm has two blind spots that one averaged percentage hides. The full list of caveats
+is in the README.

@@ -24,7 +24,7 @@ uv sync --extra embed
 
 ## Run
 
-The M1 report. Offline, no API key, about twelve seconds:
+The M1 report. Offline, no API key, about ten seconds:
 
 ```
 uv run harnessgrad report attribution
@@ -37,15 +37,31 @@ of its `--json`. It prints its own wall clock too.
 
 The last run: 480 faults planned across 11 mutators, 380 built, 205 of those live in the
 sense that at least one task failed under them, over 15 components and all 10 component
-kinds. That produced 241 failure clusters and 394 cluster-task pairs.
+kinds. Those 205 faults produced 241 clustered failures and 394 cluster-task pairs.
 
-Top-1 accuracy on naming the damaged component:
+241 is not 241 distinct failure modes. It counts one clustered failure per fault, and behind
+it are 23 distinct clusters and 24 distinct (cluster, damaged component) situations, each
+re-presented once per fault that landed on it. Every arm answers a recurring situation the
+same way it answered it the first time: zero situations come out mixed for the structural
+and causal arms, two for the reflective one. The campaign made 24 decisions and counted them
+394 times.
 
-| arm | component | step | cost |
-|---|---|---|---|
-| provenance mass alone | 38.8% | 31.9% | free |
-| offline stand-in diagnoser | 47.5% | 41.5% | one call per cluster |
-| counterfactual probe | 84.5% | 82.8% | 9.2 rollout equivalents per cluster |
+Top-1 accuracy on naming the damaged component, both denominators:
+
+| arm | per situation, n=24 | per pair, n=394 | step, per pair, n=354 | cost |
+|---|---|---|---|---|
+| provenance mass alone | 16.7% | 38.8% | 31.9% | free |
+| offline stand-in diagnoser | 25.0% | 47.5% | 41.5% | one call per cluster |
+| counterfactual probe | 66.7% | 84.5% | 82.8% | 9.2 rollout equivalents per cluster |
+
+Both columns are real and they answer different questions. Per situation counts each
+distinct decision once, and scores it a hit only if the arm was right every time that
+situation came round. Per pair counts the failures a reader would actually be handed,
+weighted by how often each one happened. On this run per pair is the higher of the two,
+because the mutators that fired most often land on situations the arm gets right:
+`invert_config_bool` and `truncate_description` alone produced 100 of the 205 live faults
+and 195 of the 394 pairs. Quote both or quote neither. The report prints the pair line
+directly under the situation line for that reason.
 
 The probe did not decide all of the third row. In 34 of the 241 clusters two candidates
 flipped at the identical top rate, so the free prior chose between them, and in 2 more
@@ -53,18 +69,20 @@ nothing flipped at all. Those 36 pairs are wrong 36 times. Over the 358 pairs th
 separated on its own the causal arm is 93.0%, and the 84.5% averages the two. The report
 prints that split as its first line and again in the "What settled each blame" table.
 
-The causal arm's 61 misses are not spread around. It scores seven of the ten component
-kinds perfectly. The misses are four components in two failure modes, and you can read both
-off the causal confusion matrix that the report prints last.
+The causal arm's 61 pair-level misses are not spread around. They are 8 of the 24
+situations, on four components, in two failure modes. It scores seven of the ten component
+kinds perfectly. You can read both modes off the causal confusion matrix that the report
+prints last; its caption spells out the kind abbreviations its rows use.
 
 The 34 ties are all `skill:refund_policy` and `subagent:refund_desk`, wrong in both
-directions, 21 pairs one way and 13 the other. Ablating either kills the same span, so the
-two flip rates come out identical, and the damaged one is the one that lost bytes, so a
-byte-mass prior lands on its intact sibling every time. Every one of those clusters holds a
-single task.
+directions, 21 pairs one way and 13 the other, which is two of the eight missed situations.
+Ablating either kills the same span, so the two flip rates come out identical, and the
+damaged one is the one that lost bytes, so a byte-mass prior lands on its intact sibling
+every time. Every one of those clusters holds a single task.
 
-The other 27 misses are every `tool_impl` fault in the run, 0 of 27. A tool implementation
-writes no prompt bytes. In 10 of those clusters that makes the free rule-out call it
+The other 27 misses are every `tool_impl` fault in the run, 0 of 27, and they are the other
+six missed situations. A tool implementation writes no prompt bytes.
+In 10 of those clusters that makes the free rule-out call it
 impossible, so it is never a candidate. In the other 17 the fused prior ranks it eighth:
 provenance mass alone would have put it fifth, and the diagnoser call pushes it down.
 Probes are bought in waves of four down that ordering and stop at the first wave that
@@ -88,11 +106,17 @@ calls that direction exact. This run says it is not.
 The other commands:
 
 ```
-uv run harnessgrad init ./harness          # scaffold, then check the adapter tells the truth
-uv run harnessgrad faultgen --seeds 4      # run an injection campaign
-uv run harnessgrad attribute BUNDLE.json   # rank suspects for recorded failures
-uv run harnessgrad gate --audit            # check the test split is unreadable
+uv run harnessgrad init ./harness                             # scaffold, then check the adapter tells the truth
+uv run harnessgrad faultgen --seeds 4 --episodes ./episodes   # run an injection campaign
+uv run harnessgrad attribute ./episodes/<one>.json            # rank suspects for one recorded fault
+uv run harnessgrad gate --audit                               # check the test split is unreadable
 ```
+
+`faultgen` writes nothing without `--episodes`; with it you get one bundle per live fault,
+named after the mutator and the component, and `attribute` reads one of those. The 4 seeds
+above produce 76 bundles on the mock harness. `attribute` runs the structural and reflective
+arms only: a counterfactual probe needs a live environment to re-run against, so the causal
+column lives in `report attribution`.
 
 Tests:
 
@@ -164,8 +188,10 @@ which is why 36 blames with trials behind them are reported outside the causal n
 Coverage is uneven. All 11 mutators landed at least one live fault, but 175 of the 380
 built faults changed the text and no task noticed, and 100 more were declined by a mutator
 that read the text and found nothing to change. Two mutators, `invert_config_bool` and
-`truncate_description`, produced 100 of the 205 live faults. `misorder_instructions`
-produced 5 out of 80 planned, so reordering is barely exercised at all.
+`truncate_description`, produced 100 of the 205 live faults and 195 of the 394 pairs.
+`misorder_instructions` produced 5 out of 80 planned, so reordering is barely exercised at
+all. That skew is what the per-pair column is weighted by, and it is why the per-situation
+column is next to it.
 
 The step column carries nothing of its own on this suite. All three arms localize with the
 same function, and on this environment the first unsatisfied span is always the span the

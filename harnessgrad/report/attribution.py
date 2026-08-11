@@ -26,6 +26,13 @@ Coverage is reported next to accuracy. A campaign where most mutators decline an
 most faults change nothing is a campaign whose accuracy describes a handful of
 mutators, and the reader sees that before the percentages.
 
+A cluster-task pair is not a decision. The campaign hands an arm the same
+(cluster, damaged component) once per fault that produced it, so the pair
+denominator is fault multiplicity and the number of distinct decisions behind it
+is much smaller. Both scores are computed, the per-decision one leads, and the
+count of decisions an arm answered both ways is printed so a reader can check
+whether the repeats carried anything at all.
+
 The structural arm is scored on the property the spec claims for it. Section 5
 claims an exact one-directional rule-out and a working set of 3-10, not ranking
 quality, so both get measured and the rule-out gets to fail.
@@ -89,6 +96,7 @@ __all__ = [
     "decisive_span",
     "localize_span",
     "run_campaign",
+    "situation_key",
 ]
 
 # Structural is the free prior, reflective is one diagnoser call, causal buys
@@ -204,6 +212,9 @@ class ArmMetrics(BaseModel):
 
     arm: str
     n_pairs: int = 0
+    situations: int = 0
+    situation_hits: int = 0
+    situation_mixed: int = 0
     component_hits: int = 0
     top3_hits: int = 0
     reciprocal_rank: float = 0.0
@@ -224,7 +235,24 @@ class ArmMetrics(BaseModel):
 
     @property
     def component_accuracy(self) -> float:
+        """Right component, over cluster-task pairs.
+
+        Every pair counts, so a situation the campaign produced forty faults for
+        weighs forty times one the campaign produced once. That is a weighting by
+        fault multiplicity, not by decisions made, and it is why
+        `situation_accuracy` sits next to it.
+        """
         return self.component_hits / self.n_pairs if self.n_pairs else 0.0
+
+    @property
+    def situation_accuracy(self) -> float:
+        """Right component, scoring each distinct decision once.
+
+        A situation counts as a hit only if the arm named the damaged component
+        every time that situation came round, so a situation it answered both ways
+        is a miss here and is also counted on its own in `situation_mixed`.
+        """
+        return self.situation_hits / self.situations if self.situations else 0.0
 
     @property
     def gated_component_accuracy(self) -> float:
@@ -434,7 +462,15 @@ class M1Result(BaseModel):
     taxonomy_kinds: int = len(ComponentKind)
     mutator_coverage: list[CoverageRow] = Field(default_factory=list)
     kind_coverage: list[CoverageRow] = Field(default_factory=list)
+    # Three different units, all of them printed, because they are three
+    # different denominators. `clusters` counts clustered failures, one per fault
+    # per cluster, so a cluster that eleven faults reproduce is counted eleven
+    # times. `clusters_distinct` counts the cluster ids behind them.
+    # `situations` counts distinct (cluster, damaged component) pairs, which is
+    # how many separate questions the campaign actually asked.
     clusters: int = 0
+    clusters_distinct: int = 0
+    situations: int = 0
     clusters_gated: int = 0
     metrics: list[ArmMetrics] = Field(default_factory=list)
     blame_basis: list[BasisRow] = Field(default_factory=list)
@@ -492,6 +528,35 @@ def decisive_span(intact: Trace, damaged: Trace) -> str:
         if span.metrics.get(SATISFIED, 1.0) <= 0.0:
             return span.span_id
     return ""
+
+
+def situation_key(result: ArmResult) -> tuple[str, str]:
+    """The question an arm was asked, stripped of how many faults asked it.
+
+    One cluster plus one damaged component. Every fault that lands on the same
+    component and produces the same failure signature re-presents this exact
+    question, and an arm that reads the same inputs gives the same answer, so the
+    repeats are one decision no matter how many pairs they contribute.
+    """
+    return (result.cluster_id, result.truth_component)
+
+
+def _score_situations(results: Sequence[ArmResult], metrics: Sequence[ArmMetrics]) -> None:
+    """Fill in each arm's per-situation score alongside its per-pair one.
+
+    Written as a pass over the finished results rather than folded into `_tally`
+    because it needs every occurrence of a situation before it can say whether the
+    arm was consistent about it, and consistency is the whole evidence for whether
+    the repeats are redundant.
+    """
+    for m in metrics:
+        groups: dict[tuple[str, str], list[bool]] = {}
+        for result in results:
+            if result.arm == m.arm:
+                groups.setdefault(situation_key(result), []).append(result.component_hit)
+        m.situations = len(groups)
+        m.situation_hits = sum(1 for hits in groups.values() if all(hits))
+        m.situation_mixed = sum(1 for hits in groups.values() if any(hits) and not all(hits))
 
 
 def localize_span(trace: Trace, cluster: FailureCluster) -> str:
@@ -727,6 +792,7 @@ async def run_campaign(
     mutator_rows = coverage.mutator_rows()
     kind_rows = coverage.kind_rows()
     metrics = [tallies[arm].metrics for arm in cfg.arms]
+    _score_situations(results, metrics)
     causal_arm = "causal" if "causal" in cfg.arms else cfg.arms[0]
     free_arm = "structural" if "structural" in cfg.arms else cfg.arms[0]
     confusion = [
@@ -757,6 +823,8 @@ async def run_campaign(
         mutator_coverage=mutator_rows,
         kind_coverage=kind_rows,
         clusters=clusters_seen,
+        clusters_distinct=len({r.cluster_id for r in results}),
+        situations=len({situation_key(r) for r in results}),
         clusters_gated=clusters_gated,
         metrics=metrics,
         blame_basis=[row for arm in cfg.arms for row in tallies[arm].basis_rows()],
@@ -977,6 +1045,32 @@ def _caveats(
 
     first = cfg.arms[0] if cfg.arms else ""
     own = [r for r in results if r.arm == first]
+
+    pairs = sum(len(r.task_ids) for r in own)
+    situations: dict[tuple[str, str], int] = {}
+    per_mutator: dict[str, int] = {}
+    for r in own:
+        key = situation_key(r)
+        situations[key] = situations.get(key, 0) + len(r.task_ids)
+        per_mutator[r.mutator] = per_mutator.get(r.mutator, 0) + len(r.task_ids)
+    if situations and len(situations) < pairs:
+        busiest = sorted(per_mutator.items(), key=lambda kv: (-kv[1], kv[0]))[:2]
+        out.append(
+            Caveat(
+                arm="all",
+                label="pairs are not decisions",
+                detail=(
+                    f"the {pairs} cluster-task pairs under every accuracy above are "
+                    f"{len(situations)} distinct (cluster, damaged component) situations "
+                    f"recurring, over {len({k[0] for k in situations})} distinct clusters; the "
+                    f"largest single situation contributes {max(situations.values())} pairs, and "
+                    + " and ".join(f"{name} contributes {n}" for name, n in busiest)
+                    + "; a per-pair score therefore weights each decision by how many faults "
+                    "landed on it, so the per-situation column is the one to quote"
+                ),
+            )
+        )
+
     labeled = sum(len(r.span_hits) for r in own)
     span_hits = sum(1 for r in own for hit in r.span_hits.values() if hit)
     unlabeled = sum(len(r.unlabeled_tasks) for r in own)

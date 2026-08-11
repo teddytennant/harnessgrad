@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from harnessgrad.report import (
     M1Result,
+    abbreviations,
     basis_table,
     caveat_table,
     confusion_table,
     coverage_table,
+    decisions_table,
     exoneration_table,
     headline,
     kind_table,
@@ -15,6 +17,7 @@ from harnessgrad.report import (
     to_text,
     top_confusions_table,
 )
+from harnessgrad.types import ComponentKind
 
 
 def test_the_table_reads_in_a_terminal(campaign: M1Result) -> None:
@@ -72,10 +75,49 @@ def test_no_cross_benchmark_comparison_anywhere_in_the_output(campaign: M1Result
 def test_every_rate_in_the_summary_has_its_count_beside_it(campaign: M1Result) -> None:
     table = summary_table(campaign)
     headers = [str(col.header) for col in table.columns]
-    assert headers[1] == "n"
+    # Each accuracy sits immediately to the right of the count it divides by.
+    assert headers[1:5] == ["situations", "situation", "n", "component"]
     assert "gated n" in headers
     assert "reachable" in headers
     assert table.row_count == len(campaign.metrics)
+
+
+def test_the_summary_carries_the_strict_score_next_to_the_wide_one(
+    campaign: M1Result,
+) -> None:
+    """Measured 16.7% / 25.0% / 66.7% over 24 situations, against 38.8% / 47.5% / 84.5%.
+
+    The pair column is a fault-multiplicity-weighted average. Printing it without
+    the count of decisions under it lets a reader quote 84.5% as if the campaign
+    had asked 394 questions, and it asked 24.
+    """
+    text = to_text(campaign, width=150)
+    for arm in campaign.metrics:
+        assert f"{arm.situation_accuracy:.1%}" in text
+        assert f"{arm.component_accuracy:.1%}" in text
+        assert arm.situations < arm.n_pairs
+
+
+def test_the_decisions_table_states_both_denominators_and_the_mixed_count(
+    campaign: M1Result,
+) -> None:
+    """Measured 24 situations against 394 pairs, mixed 0 / 2 / 0 by arm.
+
+    mixed is the evidence for the collapse. At zero the arm answered a recurring
+    situation the same way every time, so the extra pairs carried no decision, and
+    the pair denominator is repetition rather than support.
+    """
+    table = decisions_table(campaign)
+    assert table is not None
+    headers = [str(col.header) for col in table.columns]
+    assert headers == ["arm", "situations", "per situation", "mixed", "pairs", "per pair"]
+    assert table.row_count == len(campaign.metrics)
+
+    text = to_text(campaign, width=150)
+    assert text.index("How many decisions") < text.index("Attribution against injected ground")
+    for arm in campaign.metrics:
+        assert arm.situation_mixed <= arm.situations
+    assert campaign.metrics_for("causal").situation_mixed == 0
 
 
 def test_the_structural_arm_is_scored_on_its_rule_out(campaign: M1Result) -> None:
@@ -134,6 +176,51 @@ def test_the_confusion_matrix_has_one_table_per_arm(campaign: M1Result) -> None:
         assert table.row_count == len({row.truth for row in campaign.confusion_for(arm)})
 
 
+def test_no_two_component_kinds_share_an_abbreviation() -> None:
+    """meta and middleware both used to render as `m:`, skill and subagent as `s:`.
+
+    The README tells a reader to read the causal arm's misses off this matrix, so
+    two kinds under one label sends them to the wrong row. The map covers the
+    whole taxonomy rather than the kinds one run damaged, so a kind keeps its
+    abbreviation between runs.
+    """
+    short = abbreviations([kind.value for kind in ComponentKind])
+    assert len(set(short.values())) == len(short)
+    assert short["meta"] != short["middleware"]
+    assert short["skill"] != short["subagent"]
+    assert short["memory_policy"] == "mp"
+
+
+def test_the_matrix_labels_and_spells_out_its_own_abbreviations(campaign: M1Result) -> None:
+    table = confusion_table(campaign, "causal")
+    caption = str(table.caption)
+    short = abbreviations([kind.value for kind in ComponentKind])
+    kinds = {row.truth.partition(":")[0] for row in campaign.confusion_for("causal")}
+    for kind in kinds:
+        assert f"{short[kind]} is {kind}" in caption
+    headers = [str(col.header) for col in table.columns][1:]
+    assert len(set(headers)) == len(headers)
+
+
+def test_the_matrix_says_which_unit_its_cells_count(campaign: M1Result) -> None:
+    """The accuracy table divides by 394 pairs and the matrix cells sum to 241 clusters.
+
+    Two units, printed one under the other, and neither caption used to name its
+    own. A reader adding up a matrix row and comparing it to the accuracy
+    denominator was comparing different things.
+    """
+    causal = campaign.metrics_for("causal")
+    caption = str(confusion_table(campaign, "causal").caption)
+    total = sum(row.count for row in campaign.confusion_for("causal"))
+    assert total == causal.clusters != causal.n_pairs
+    assert f"cells count clustered failures, {total} of them" in caption
+    assert f"{causal.n_pairs} cluster-task pairs" in caption
+    assert f"{causal.situations} situations" in caption
+    assert f"clustered failures, {campaign.clusters} of them" in str(
+        summary_table(campaign).caption
+    )
+
+
 def test_the_largest_confusions_are_listed_for_a_narrow_terminal(campaign: M1Result) -> None:
     """A fifteen component matrix is unreadable at eighty columns, so the list exists."""
     table = top_confusions_table(campaign, limit=3)
@@ -152,15 +239,30 @@ def test_the_headline_quotes_a_probing_arm_on_what_its_probe_decided(
     decided = campaign.decided_by_probe("causal")
     causal = campaign.metrics_for("causal")
     assert decided is not None
-    # The number that leads is the probe's, and the mixed one is still printed.
-    assert f"{decided.accuracy:.1%} of the {decided.pairs} its probe decided" in text
-    assert f"over all {causal.n_pairs} pairs is {causal.component_accuracy:.1%}" in text
+    assert f"{decided.accuracy:.1%} of the {decided.pairs} pairs its probe decided" in text
+    assert f"full causal probe {causal.component_accuracy:.1%} of {causal.n_pairs}" in text
     assert f"structural only {campaign.metrics_for('structural').component_accuracy:.1%}" in text
+
+
+def test_the_headline_leads_with_the_stricter_denominator(campaign: M1Result) -> None:
+    """Measured 66.7% of 24 situations on the first line, 84.5% of 394 pairs on the second.
+
+    Both are legitimate and neither can be lifted out alone: the strict one leads,
+    the wide one follows with the sentence that says what its denominator is made
+    of. An earlier version printed only the wide one.
+    """
+    lines = headline(campaign).splitlines()
+    causal = campaign.metrics_for("causal")
+    assert lines[0].startswith("component level, one score per situation:")
+    assert f"full causal probe {causal.situation_accuracy:.1%} of {causal.situations}" in lines[0]
+    assert f"{causal.component_accuracy:.1%} of {causal.n_pairs}" in lines[1]
+    assert f"those {causal.situations} situations recurring" in lines[1]
+    assert f"{causal.component_accuracy:.1%}" not in lines[0]
 
 
 def test_the_headline_leads_the_rendered_report(campaign: M1Result) -> None:
     text = to_text(campaign, width=150)
-    assert text.startswith("component level:")
+    assert text.startswith("component level, one score per situation:")
 
 
 def test_an_empty_result_still_renders() -> None:
@@ -170,3 +272,4 @@ def test_an_empty_result_still_renders() -> None:
     assert rule_out_table(empty) is None
     assert probe_table(empty) is None
     assert caveat_table(empty) is None
+    assert decisions_table(empty) is None

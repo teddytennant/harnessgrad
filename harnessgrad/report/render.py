@@ -11,19 +11,21 @@ different claim from accuracy over the faults it planned.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from rich.console import Console
 from rich.table import Table
 
 from harnessgrad.report.attribution import BASIS_LABEL, M1Result
-from harnessgrad.types import BlameBasis
+from harnessgrad.types import BlameBasis, ComponentKind
 
 __all__ = [
+    "abbreviations",
     "basis_table",
     "caveat_table",
     "confusion_table",
     "coverage_table",
+    "decisions_table",
     "exoneration_table",
     "headline",
     "kind_table",
@@ -43,54 +45,118 @@ _ARM_LABEL = {
 
 
 def headline(result: M1Result) -> str:
-    """One line per arm, and for an arm that probed, the number its probe decided.
+    """The three denominators, strictest first, each with its count attached.
 
-    An arm that bought trials is quoted on the blames its own probe separated,
-    not on every blame it emitted, because the rest were settled by the free
-    prior with a trial count attached. The mixed figure follows on its own line
-    so nobody has to go looking for it.
+    Strictest first because the campaign asks the same question many times and a
+    per-pair average is weighted by how often each question came round rather
+    than by how many questions there were. The per-pair line is still printed
+    directly under it, and a probing arm still gets quoted on the blames its own
+    probe separated, so all three are readable together and none of them can be
+    lifted out of the report on its own.
     """
     m = result.metrics
     if not m:
         return "no arms ran"
-    parts = []
-    tail = []
+
+    situations = [
+        f"{_ARM_LABEL.get(arm.arm, arm.arm)} {arm.situation_accuracy:.1%} of {arm.situations}"
+        for arm in m
+    ]
+    pairs = [
+        f"{_ARM_LABEL.get(arm.arm, arm.arm)} {arm.component_accuracy:.1%} of {arm.n_pairs}"
+        for arm in m
+    ]
+    lines = ["component level, one score per situation: " + ", ".join(situations)]
+    if any(arm.situations < arm.n_pairs for arm in m):
+        lines.append(
+            "the same blames per cluster-task pair: "
+            + ", ".join(pairs)
+            + f". A situation is one (cluster, damaged component); the {m[0].n_pairs} pairs are "
+            f"those {m[0].situations} situations recurring, so this line weights a decision by "
+            "how many faults landed on it."
+        )
+    else:
+        lines = ["component level: " + ", ".join(pairs)]
+
     for arm in m:
-        label = _ARM_LABEL.get(arm.arm, arm.arm)
         decided = result.decided_by_probe(arm.arm)
         if decided is None or decided.pairs == arm.n_pairs:
-            parts.append(f"{label} {arm.component_accuracy:.1%} of {arm.n_pairs}")
             continue
-        parts.append(f"{label} {decided.accuracy:.1%} of the {decided.pairs} its probe decided")
         rest = [
             f"{BASIS_LABEL[row.basis]} {row.hits}/{row.pairs}"
             for row in result.basis_for(arm.arm)
             if row.basis != BlameBasis.PROBE.value
         ]
-        tail.append(
-            f"{label} over all {arm.n_pairs} pairs is {arm.component_accuracy:.1%}, "
-            f"which folds in " + ", ".join(rest)
+        label = _ARM_LABEL.get(arm.arm, arm.arm)
+        lines.append(
+            f"{label} is {decided.accuracy:.1%} of the {decided.pairs} pairs its probe decided; "
+            f"the rest went to the free prior, " + ", ".join(rest)
         )
-    return "\n".join(["component level: " + ", ".join(parts), *tail])
+    return "\n".join(lines)
+
+
+def decisions_table(result: M1Result) -> Table | None:
+    """The pair denominator taken apart, because it is mostly repetition.
+
+    Printed before the accuracy table rather than after it. A reader who stops
+    here has the strict number and knows what the wide one is made of, which is
+    the opposite of the failure mode this table exists for.
+    """
+    if not result.metrics:
+        return None
+    table = Table(
+        title="How many decisions the accuracy below is averaging",
+        caption=(
+            "a situation is one (cluster, damaged component). The campaign re-presents it once "
+            "per fault that produced it, and an arm reading the same inputs answers the same "
+            "way, so situations count decisions and pairs count how often each decision came "
+            "round. A situation scores as a hit only if the arm was right every time it "
+            "recurred. mixed counts the situations answered both ways, which is the evidence "
+            "for whether the repeats carried anything: at mixed 0 the pair column is one "
+            "decision per situation, multiplied."
+        ),
+        caption_justify="left",
+    )
+    table.add_column("arm", style="bold")
+    table.add_column("situations", justify="right")
+    table.add_column("per situation", justify="right")
+    table.add_column("mixed", justify="right")
+    table.add_column("pairs", justify="right")
+    table.add_column("per pair", justify="right")
+    for arm in result.metrics:
+        table.add_row(
+            _ARM_LABEL.get(arm.arm, arm.arm),
+            str(arm.situations),
+            f"{arm.situation_accuracy:.1%}",
+            str(arm.situation_mixed),
+            str(arm.n_pairs),
+            f"{arm.component_accuracy:.1%}",
+        )
+    return table
 
 
 def summary_table(result: M1Result) -> Table:
     table = Table(
         title="Attribution against injected ground truth",
         caption=(
-            "component: the arm's top suspect is the component that was damaged, over every "
-            "blame however it was settled, which for a probing arm is not its causal number; "
-            "see what settled each blame below. "
-            "gated: the same, over clusters with three or more distinct tasks. "
-            "reachable: the damaged component was on the candidate list at all, which is "
-            "this arm's ceiling. span: the shared localizer named the span where the damage "
+            "situation: the arm named the damaged component every time this (cluster, damaged "
+            "component) came round, over the distinct situations, which is one score per "
+            "decision. component: the same, over cluster-task pairs, so a situation many "
+            "faults reproduced counts many times. Both are over every blame however it was "
+            "settled, which for a probing arm is not its causal number; see what settled each "
+            "blame below. gated: the pair score over clusters with three or more distinct "
+            "tasks. reachable: the damaged component was on the candidate list at all, which "
+            "is this arm's ceiling. span: the shared localizer named the span where the damage "
             "first changed behaviour. step: component and span both right. n is cluster-task "
             "pairs; span n drops the pairs whose failing check is tied to no span, since "
-            "there is no span there to predict."
+            f"there is no span there to predict. The confusion matrices below count neither "
+            f"unit: their cells are clustered failures, {result.clusters} of them."
         ),
         caption_justify="left",
     )
     table.add_column("arm", style="bold")
+    table.add_column("situations", justify="right")
+    table.add_column("situation", justify="right")
     table.add_column("n", justify="right")
     table.add_column("component", justify="right")
     table.add_column("gated", justify="right")
@@ -107,6 +173,8 @@ def summary_table(result: M1Result) -> Table:
     for arm in result.metrics:
         table.add_row(
             _ARM_LABEL.get(arm.arm, arm.arm),
+            str(arm.situations),
+            f"{arm.situation_accuracy:.1%}",
             str(arm.n_pairs),
             f"{arm.component_accuracy:.1%}",
             f"{arm.gated_component_accuracy:.1%}" if arm.gated_pairs else "-",
@@ -299,10 +367,53 @@ def _share(rate: float, n: int) -> str:
     return f"{rate:.1%} of {n}" if n else "-"
 
 
-def _short(cid: str) -> str:
+def _stem(kind: str, width: int) -> str:
+    """First `width` letters of the leading word, then one letter per word after it."""
+    head, *rest = kind.split("_")
+    return head[:width] + "".join(part[0] for part in rest)
+
+
+def abbreviations(kinds: Sequence[str]) -> dict[str, str]:
+    """A short form per component kind, widened until no two collide.
+
+    Initials alone are not enough: `meta` and `middleware` both start with m,
+    `skill` and `subagent` both with s, and a matrix that renders both as `m:`
+    tells a reader to look at the wrong row. Colliding kinds take one more letter
+    of their first word until they separate, and the input is the whole taxonomy
+    rather than the kinds this run happened to damage, so the same kind gets the
+    same abbreviation in every run.
+    """
+    short = {kind: _stem(kind, 1) for kind in kinds}
+    for width in range(2, 1 + max((len(k) for k in kinds), default=1)):
+        seen: dict[str, int] = {}
+        for form in short.values():
+            seen[form] = seen.get(form, 0) + 1
+        clashing = {form for form, n in seen.items() if n > 1}
+        if not clashing:
+            break
+        short = {
+            kind: _stem(kind, width) if form in clashing else form for kind, form in short.items()
+        }
+    return short
+
+
+def _abbreviations(result: M1Result) -> dict[str, str]:
+    kinds = {kind.value for kind in ComponentKind}
+    for row in result.confusion:
+        kinds.add(row.truth.partition(":")[0])
+        kinds.add(row.blamed.partition(":")[0])
+    return abbreviations(sorted(kinds))
+
+
+def _short(cid: str, short: Mapping[str, str]) -> str:
     kind, _, name = cid.partition(":")
-    initials = "".join(part[0] for part in kind.split("_"))
-    return f"{initials}:{name}"
+    return f"{short.get(kind, kind)}:{name}"
+
+
+def _key(cids: Sequence[str], short: Mapping[str, str]) -> str:
+    """Spell out the abbreviations a table actually used."""
+    kinds = sorted({cid.partition(":")[0] for cid in cids})
+    return ", ".join(f"{short.get(kind, kind)} is {kind}" for kind in kinds)
 
 
 def confusion_table(result: M1Result, arm: str) -> Table:
@@ -310,22 +421,33 @@ def confusion_table(result: M1Result, arm: str) -> Table:
     truths = sorted({row.truth for row in rows})
     blames = sorted({row.blamed for row in rows})
     counts = {(row.truth, row.blamed): row.count for row in rows}
+    short = _abbreviations(result)
+    metrics = next((m for m in result.metrics if m.arm == arm), None)
 
+    unit = f"cells count clustered failures, {sum(row.count for row in rows)} of them"
+    if metrics is not None:
+        unit += (
+            f", not the {metrics.n_pairs} cluster-task pairs in the accuracy table and not the "
+            f"{metrics.situations} situations beside them"
+        )
     table = Table(
         title=f"Confusion matrix, {_ARM_LABEL.get(arm, arm)}",
-        caption="rows are the component that was damaged, columns are the component blamed",
+        caption=(
+            f"rows are the component that was damaged, columns are the component blamed; "
+            f"{unit}. Kinds: {_key(truths + blames, short)}."
+        ),
         caption_justify="left",
     )
     table.add_column("damaged \\ blamed", style="bold")
     for blamed in blames:
-        table.add_column(_short(blamed), justify="right")
+        table.add_column(_short(blamed, short), justify="right")
     for truth in truths:
         cells = []
         for blamed in blames:
             n = counts.get((truth, blamed), 0)
             style = "green" if truth == blamed else "red"
             cells.append(f"[{style}]{n}[/{style}]" if n else "-")
-        table.add_row(_short(truth), *cells)
+        table.add_row(_short(truth, short), *cells)
     return table
 
 
@@ -335,9 +457,14 @@ def top_confusions_table(result: M1Result, limit: int = 6) -> Table | None:
     rows = [row for row in result.confusion if row.truth != row.blamed]
     if not rows:
         return None
+    short = _abbreviations(result)
     table = Table(
         title=f"Largest confusions, top {limit} per arm",
-        caption="the same numbers as the matrices below, in the shape a narrow terminal can read",
+        caption=(
+            "the same numbers as the matrices below, in the shape a narrow terminal can read. "
+            "n counts clustered failures, not the cluster-task pairs the accuracy table divides "
+            "by."
+        ),
         caption_justify="left",
     )
     table.add_column("arm", style="bold")
@@ -352,8 +479,8 @@ def top_confusions_table(result: M1Result, limit: int = 6) -> Table | None:
         for row in worst[:limit]:
             table.add_row(
                 _ARM_LABEL.get(row.arm, row.arm),
-                _short(row.truth),
-                _short(row.blamed),
+                _short(row.truth, short),
+                _short(row.blamed, short),
                 str(row.count),
             )
     return table
@@ -423,8 +550,10 @@ def _preamble(result: M1Result) -> Sequence[str]:
         f"mutators         {result.mutators_live} of {result.mutators_total} landed a live fault",
         f"components       {len(result.components_damaged)} of {result.components_total} damaged, "
         f"{result.kinds_live} of {result.kinds_total} kinds",
-        f"clusters         {result.clusters} scored "
+        f"clusters         {result.clusters} scored, {result.clusters_distinct} of them distinct "
         f"({result.clusters_gated} cleared the consensus gate)",
+        f"situations       {result.situations} distinct (cluster, damaged component) pairs, "
+        f"which is how many separate decisions the accuracy table averages",
         f"probe budget     top {result.top_k} suspects per cluster",
         f"wall clock       {result.seconds:.1f}s",
     ]
@@ -443,6 +572,10 @@ def render(result: M1Result, console: Console | None = None) -> None:
     if caveats is not None:
         out.print()
         out.print(caveats)
+    decisions = decisions_table(result)
+    if decisions is not None:
+        out.print()
+        out.print(decisions)
     out.print()
     out.print(summary_table(result))
     optional: tuple[Table | None, ...] = (
