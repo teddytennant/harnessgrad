@@ -293,21 +293,23 @@ def audit_partitions(
     else:
         notes.append(f"{private / private_db_name} has not been created yet")
 
-    same_device = (
-        public_facts.exists
-        and private_facts.exists
-        and public_facts.device_id == private_facts.device_id
-    )
-    checks.append(
-        _check(
-            "partitions_on_separate_mounts",
-            not same_device,
-            "public and private roots share a device, so a mount-level guard cannot separate them"
-            if same_device
-            else "public and private roots are on different devices",
-            hard=False,
+    if public_facts.exists and private_facts.exists:
+        same_device = public_facts.device_id == private_facts.device_id
+        checks.append(
+            _check(
+                "partitions_on_separate_mounts",
+                not same_device,
+                "public and private roots share a device, so a mount-level guard "
+                "cannot separate them"
+                if same_device
+                else "public and private roots are on different devices",
+                hard=False,
+            )
         )
-    )
+    else:
+        # Two device ids that were never read are not two different devices.
+        absent = ", ".join(f.path for f in (public_facts, private_facts) if not f.exists)
+        notes.append(f"the roots were not compared for a shared device, {absent} is missing")
 
     if private_facts.mount is not None:
         checks.append(

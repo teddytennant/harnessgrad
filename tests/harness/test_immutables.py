@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from harnessgrad.harness import GitHarness, digest, verify_immutables, verify_rollout
+from harnessgrad.harness import GitHarness, checksum_disk, digest, verify_immutables, verify_rollout
+from harnessgrad.harness.immutables import MISSING
 from harnessgrad.types import Span, Trace
 from tests.harness.fixture import IMMUTABLE_FILES
 
@@ -94,6 +95,20 @@ def test_verify_reports_every_kind_of_change_at_once() -> None:
     assert "added: c" in check.detail
 
 
-def test_an_empty_immutable_set_is_vacuously_intact(tmp_path: Path) -> None:
+def test_hashing_nothing_is_not_a_pass() -> None:
+    # Point the checker at the wrong root and every declared path drops out. The
+    # old version called that intact, which is a green check over an empty set.
     check = verify_immutables({}, {})
-    assert check.passed
+    assert not check.passed
+    assert "nothing was verified" in check.detail
+    assert not verify_immutables({"a": "sha256:1"}, {}).passed
+
+
+def test_a_declared_path_that_is_not_there_is_recorded_and_fails(tmp_path: Path) -> None:
+    (tmp_path / "verifier.py").write_text("def score(t): return 0.0\n")
+    sums = checksum_disk(tmp_path, ["verifier.py", "ledger.db", "instrument"])
+    assert sums["ledger.db"] == MISSING
+    assert sums["instrument"] == MISSING
+    check = verify_immutables(sums, sums)
+    assert not check.passed
+    assert "ledger.db" in check.detail and "instrument" in check.detail

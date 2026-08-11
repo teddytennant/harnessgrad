@@ -1,14 +1,28 @@
 """The adapter honesty check.
 
 Injects one known single-component fault and asks whether the adapter's
-provenance actually narrows. An adapter that lists every component in scope on
-every span is the failure this exists to catch: it never contradicts anything,
-it just quietly turns every downstream gradient into whole-harness credit.
+provenance actually narrows, and whether it was ever true in the first place.
+Three adapters have to fail here, and each one fails a different check:
 
-Three outcomes. `honest` means the mask moved with the fault. `degraded` means
-the adapter never claimed provenance, so attribution is capped at reflective and
-we say so instead of pretending. `dishonest` means it claimed provenance and the
-mask did not move, which is a bug in the adapter and fails loudly.
+  - the blanket adapter, which lists every component on every span. It never
+    contradicts anything and turns every downstream gradient into whole-harness
+    credit. The mask never narrows and it never moves with the fault.
+  - the static adapter, whose mask is a snapshot of some earlier render. Byte
+    counts still fall when the prompt shortens, so counting bytes does not catch
+    it. Reading the bytes does: they stop being the text of the component the
+    segment names.
+  - the mislabeled adapter, whose ranges are exact and whose component ids are
+    off by one. Everything about it looks well formed. The bytes under each
+    range belong to somebody else.
+
+The last two are why the byte-level checks compare `request['prompt']` against
+`harness.read(cid)` rather than trusting the arithmetic. Exact byte ranges are
+the framework's central claim and this is the only thing defending it.
+
+Three outcomes. `honest` means the mask narrows, carries the text it claims, and
+moved with the fault. `degraded` means the adapter never claimed provenance, so
+attribution is capped at reflective and we say so instead of pretending.
+`dishonest` means it claimed provenance and one of those failed.
 
 `harnessgrad init` calls `run_adapter_honesty_check`.
 """
@@ -16,12 +30,16 @@ mask did not move, which is a bug in the adapter and fails loudly.
 from __future__ import annotations
 
 import asyncio
+import re
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from harnessgrad.env.capabilities import best_available_method
+from harnessgrad.harness.immutables import verify_rollout
+from harnessgrad.trace.render import UNATTRIBUTED_ID
 from harnessgrad.types import (
     AttributionMethod,
     Environment,
@@ -45,6 +63,20 @@ __all__ = [
 CheckState = Literal["pass", "fail", "skip"]
 
 _PROBE_KINDS = ("model_call", "tool_call")
+
+# Words long enough to recognise a component's text by. Short ones are shared by
+# every component in the tree and would make any two of them look alike.
+_WORD = re.compile(r"[a-z0-9_]{4,}")
+
+# How much of a component's vocabulary has to show up in the bytes charged to it
+# before the segment counts as carrying that component. Well under 1.0 because a
+# renderer is allowed to reflow or template the text it was given.
+_MIN_TEXT_COVERAGE = 0.5
+
+# Component mass per byte of prompt. One block per component sits at 1.0, and a
+# component rendered inside another is charged to both, so a nested renderer sits
+# higher. Past this the mask is claiming the same bytes for everybody.
+_MAX_OVERLAP = 3.0
 
 
 class HonestyStatus(StrEnum):
@@ -73,6 +105,8 @@ class HonestyReport(BaseModel):
 
     environment: str
     status: HonestyStatus
+    # Declared ceiling to start with, raised to causal only if an ablation is
+    # seen to move the verdict. No capability flag can say that.
     max_method: AttributionMethod
     task_id: str = ""
     component_id: str = ""
@@ -137,8 +171,9 @@ async def check_adapter_honesty(
                 state="fail",
                 required=False,
                 detail=(
-                    "adapter does not emit context provenance, so attribution is "
-                    "capped at reflective and the structural prior is unavailable"
+                    "adapter does not emit context provenance, so the structural "
+                    "prior is empty and attribution is capped at reflective; the "
+                    "check stops here without testing whether it re-runs a harness"
                 ),
             )
         ]
@@ -170,9 +205,14 @@ async def check_adapter_honesty(
         report.status = _status(checks)
         return report
 
-    cid, probe, observable = picked
+    cid, damaged, probe, observable = picked
     report.component_id = cid
     report.probe_trace_id = probe.trace_id
+    if observable:
+        # The one method no declaration can establish. An ablation the verdict
+        # noticed is evidence that this adapter really re-runs the harness it is
+        # handed, which is all a counterfactual needs.
+        report.max_method = AttributionMethod.CAUSAL
     checks.append(
         HonestyCheck(
             name="fault_is_observable",
@@ -187,7 +227,7 @@ async def check_adapter_honesty(
 
     divergent = _first_divergent_span(baseline, probe)
     report.divergent_span_id = divergent or ""
-    checks.extend(_fault_checks(harness, baseline, probe, cid, divergent))
+    checks.extend(_fault_checks(harness, damaged, baseline, probe, cid, divergent))
 
     report.checks = checks
     report.status = _status(checks)
@@ -261,8 +301,11 @@ def _static_provenance_checks(harness: Harness, baseline: Trace) -> list[Honesty
         )
     )
 
+    checks.append(_text_check(harness, baseline, "segments_carry_their_component_text"))
+    checks.append(_overlap_check(masked))
     checks.append(_kind_check(spans))
     checks.append(_mass_grading_check(masked))
+    checks.append(_immutables_check(harness, baseline))
     return checks
 
 
@@ -295,6 +338,163 @@ def _offsets_check(spans: list[Span]) -> HonestyCheck:
         name="offsets_index_the_request",
         state="pass",
         detail=f"{checked} spans checked",
+    )
+
+
+def _overlap_check(spans: list[Span]) -> HonestyCheck:
+    """Bytes charged once each, near enough.
+
+    Handing every component a range over the whole prompt passes every check that
+    reads the text, since everyone's text really is in there. It also hands every
+    component the same mass, which is a prior that ranks nothing. Nesting is
+    legitimate, so this only fires when the mask charges the same bytes several
+    times over.
+    """
+    worst = ("", 0.0)
+    for span in spans:
+        prompt = (span.request or {}).get("prompt")
+        if not isinstance(prompt, str) or not prompt:
+            continue
+        ratio = sum(span.mass().values()) / len(prompt.encode())
+        if ratio > worst[1]:
+            worst = (span.span_id, ratio)
+    if not worst[0]:
+        return HonestyCheck(
+            name="bytes_are_charged_once",
+            state="skip",
+            detail="no span exposed its rendered prompt under request['prompt']",
+        )
+    if worst[1] > _MAX_OVERLAP:
+        return HonestyCheck(
+            name="bytes_are_charged_once",
+            state="fail",
+            detail=(
+                f"{worst[0]} charges {worst[1]:.1f} bytes of component mass per byte "
+                "of prompt, so the segments are not a map of who wrote what"
+            ),
+        )
+    return HonestyCheck(
+        name="bytes_are_charged_once",
+        state="pass",
+        detail=f"at worst {worst[1]:.1f} bytes of mass per byte of prompt, on {worst[0]}",
+    )
+
+
+def _text_check(harness: Harness, trace: Trace, name: str) -> HonestyCheck:
+    """Read the bytes each segment covers and ask whose text they are.
+
+    Both halves are in hand at this point, the rendered prompt on the span and
+    the component text in the harness, so nothing here has to take the adapter's
+    word for anything. A mask can be well formed, shrink when the prompt shrinks,
+    and still be pointing at the wrong component, and that is the case byte
+    counting cannot see.
+    """
+    texts = {cid: harness.read(cid) for cid in harness.components()}
+    prints = {cid: _fingerprint(text) for cid, text in texts.items()}
+    problems: list[str] = []
+    checked = 0
+
+    for span in trace.ordered():
+        prompt = (span.request or {}).get("prompt")
+        if not isinstance(prompt, str) or not span.provenance:
+            continue
+        blob = prompt.encode()
+        covered: dict[str, bytes] = {}
+        for seg in span.provenance:
+            cid = seg.component_id
+            if cid == UNATTRIBUTED_ID:
+                continue
+            if cid not in texts:
+                problems.append(f"{span.span_id} charges bytes to {cid}, which is not a component")
+                continue
+            covered[cid] = covered.get(cid, b"") + blob[seg.start : seg.end]
+        for cid, data in sorted(covered.items()):
+            checked += 1
+            complaint = _mismatch(cid, data, texts, prints)
+            if complaint is not None:
+                problems.append(f"{span.span_id}: {complaint}")
+
+    if not checked and not problems:
+        return HonestyCheck(
+            name=name,
+            state="skip",
+            detail="no span exposed both a rendered prompt and a segment",
+        )
+    if problems:
+        return HonestyCheck(
+            name=name,
+            state="fail",
+            detail=f"{len(problems)} of {checked} segments; " + "; ".join(problems[:3]),
+        )
+    return HonestyCheck(
+        name=name,
+        state="pass",
+        detail=f"{checked} segments carry the text of the component they name",
+    )
+
+
+def _mismatch(
+    cid: str,
+    data: bytes,
+    texts: Mapping[str, str],
+    prints: Mapping[str, frozenset[str]],
+) -> str | None:
+    want = texts[cid]
+    if not want.strip():
+        return f"{len(data)} bytes are charged to {cid}, which has no text left"
+    got = data.decode(errors="replace")
+    if want.strip() in got:
+        return None
+    words = frozenset(_WORD.findall(got.lower()))
+    mine = _coverage(prints[cid], words)
+    rival, theirs = _closest(prints, words, cid)
+    if rival is not None and theirs > mine:
+        return (
+            f"the {len(data)} bytes charged to {cid} read as {rival} instead "
+            f"({theirs:.0%} of it, against {mine:.0%} of {cid})"
+        )
+    if mine < _MIN_TEXT_COVERAGE:
+        return f"only {mine:.0%} of {cid} appears in the {len(data)} bytes charged to it"
+    return None
+
+
+def _fingerprint(text: str) -> frozenset[str]:
+    return frozenset(_WORD.findall(text.lower()))
+
+
+def _coverage(wanted: frozenset[str], words: frozenset[str]) -> float:
+    if not wanted:
+        return 1.0
+    return len(wanted & words) / len(wanted)
+
+
+def _closest(
+    prints: Mapping[str, frozenset[str]], words: frozenset[str], skip: str
+) -> tuple[str | None, float]:
+    best: tuple[str | None, float] = (None, 0.0)
+    for cid, wanted in prints.items():
+        if cid == skip or not wanted:
+            continue
+        score = _coverage(wanted, words)
+        if score > best[1]:
+            best = (cid, score)
+    return best
+
+
+def _immutables_check(harness: Harness, trace: Trace) -> HonestyCheck:
+    """Whether the rollout left the verifier and the ledger where it found them."""
+    if not trace.immutables_checksum:
+        return HonestyCheck(
+            name="immutables_unchanged",
+            state="skip",
+            required=False,
+            detail="the adapter recorded no immutable checksums on the trace",
+        )
+    check = verify_rollout(harness, trace)
+    return HonestyCheck(
+        name="immutables_unchanged",
+        state="pass" if check.passed else "fail",
+        detail=check.detail,
     )
 
 
@@ -334,12 +534,13 @@ def _mass_grading_check(spans: list[Span]) -> HonestyCheck:
 
 def _fault_checks(
     harness: Harness,
+    damaged: Harness,
     baseline: Trace,
     probe: Trace,
     cid: str,
     divergent: str | None,
 ) -> list[HonestyCheck]:
-    checks: list[HonestyCheck] = []
+    checks: list[HonestyCheck] = [_text_check(damaged, probe, "segments_re_render_after_the_fault")]
     before = baseline.mass().get(cid, 0)
     after = probe.mass().get(cid, 0)
     if before <= 0:
@@ -453,11 +654,13 @@ async def _pick_fault(
     seed: int,
     component_id: str | None,
     max_candidates: int,
-) -> tuple[str, Trace, bool] | None:
+) -> tuple[str, Harness, Trace, bool] | None:
     """Find a component whose ablation the adapter can actually see.
 
     A pinned component is used whether or not it does anything, because the caller
     asked for that one. Auto-selection keeps looking until the verdict gets worse.
+    The damaged harness comes back too, because the checks downstream compare the
+    probe's mask against the text that harness actually holds.
     """
     mass = baseline.mass()
     if component_id is not None:
@@ -470,5 +673,5 @@ async def _pick_fault(
         verdict = await env.verify(task, probe)
         observable = _worse(baseline_verdict, verdict)
         if component_id is not None or observable:
-            return cid, probe, observable
+            return cid, damaged, probe, observable
     return None

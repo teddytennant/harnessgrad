@@ -144,6 +144,23 @@ def test_separate_mount_is_advisory_not_a_hard_failure(tmp_path: Path) -> None:
     assert report.isolated
 
 
+def test_two_roots_that_do_not_exist_are_not_two_mounts(tmp_path: Path) -> None:
+    # Both stat calls fail, both device ids stay -1, and the old version read
+    # that as separate mounts and printed a passing advisory line.
+    report = audit_partitions(tmp_path / "pub", tmp_path / "gone", euid=OTHER_UID)
+    assert "partitions_on_separate_mounts" not in {c.name for c in report.checks}
+    assert any("not compared for a shared device" in n for n in report.notes)
+
+
+def test_the_mount_comparison_runs_once_both_roots_are_there(tmp_path: Path) -> None:
+    (tmp_path / "pub").mkdir()
+    ensure_private_root(tmp_path / "private")
+    report = audit_partitions(tmp_path / "pub", tmp_path / "private", euid=OTHER_UID)
+    shared = next(c for c in report.checks if c.name == "partitions_on_separate_mounts")
+    assert not shared.passed
+    assert "share a device" in shared.detail
+
+
 def test_unreadable_mounts_file_is_not_fatal(tmp_path: Path) -> None:
     assert read_mounts(tmp_path / "nope") == []
     report = audit_partitions(

@@ -1,10 +1,20 @@
-"""What an environment declared it can do, and the obligation that comes with it.
+"""What an environment declared it can do, and what a declaration cannot settle.
 
-An adapter announces capabilities once. Everything downstream is then held to
-them: `attest` is the only sanctioned way to build `AttributionEvidence`, so a
-structural guess made against a recording proxy cannot be filed as a causal
-measurement. `AttestedEnvironment` enforces the same thing on the way in, by
-refusing a replay plan an adapter never claimed to support.
+Two flags decide something. `emits_provenance` decides whether a structural mask
+exists at all, so a structural claim against a recording proxy is refusable.
+`supports_span_injection` decides whether a perturb probe can run. Replay is not
+in that list: it makes a counterfactual cheaper, never possible, and `probe.py`
+degrades to a full re-run without downgrading the claim.
+
+Causal is not declarable here. What a counterfactual needs is an adapter that
+re-runs the harness it was handed, and no flag says whether it does. The honesty
+check settles it by evidence instead: ablate a component, watch the verdict move.
+
+`attest`, `audit_attributions`, and `require_attributions_honest` are an optional
+audit. Nothing in the M1 pipeline calls them, the engine builds
+`AttributionEvidence` directly, and `AttestedEnvironment` only guards the
+adapters someone chose to wrap. Read all four as a lint you can run at your own
+boundary, not as an invariant the package enforces.
 """
 
 from __future__ import annotations
@@ -45,32 +55,29 @@ class CapabilityError(RuntimeError):
     """Something asked an environment for more than it declared."""
 
 
-# Strongest first.
-_METHOD_ORDER: tuple[AttributionMethod, ...] = (
-    AttributionMethod.CAUSAL,
-    AttributionMethod.STRUCTURAL,
-    AttributionMethod.REFLECTIVE,
-)
-
-
 def permitted_methods(caps: EnvCapabilities) -> frozenset[AttributionMethod]:
-    """Reflective always, structural if the adapter emits provenance, causal if it replays.
+    """Everything but structural, and structural too once the adapter emits provenance.
 
-    Causal is tied to replay rather than to determinism because replay is what
-    makes a probe paired with its baseline. An unpaired re-run measures the
-    environment's noise as much as the intervention.
+    Causal is in the set for every adapter. That is not a claim that every
+    adapter can probe, it is an admission that the capability contract has no
+    field which would tell us. An adapter that ignores the harness it is handed,
+    like the recording proxy, will pass this and fail `check_adapter_honesty`.
     """
-    allowed = {AttributionMethod.REFLECTIVE}
-    if caps.emits_provenance:
-        allowed.add(AttributionMethod.STRUCTURAL)
-    if caps.supports_replay:
-        allowed.add(AttributionMethod.CAUSAL)
+    allowed = set(AttributionMethod)
+    if not caps.emits_provenance:
+        allowed.discard(AttributionMethod.STRUCTURAL)
     return frozenset(allowed)
 
 
 def best_available_method(caps: EnvCapabilities) -> AttributionMethod:
-    allowed = permitted_methods(caps)
-    return next(m for m in _METHOD_ORDER if m in allowed)
+    """The strongest method the declaration on its own establishes.
+
+    Never causal, because no declared flag establishes causal. The honesty check
+    raises its own ceiling to causal after it has seen an ablation move a verdict.
+    """
+    if caps.emits_provenance:
+        return AttributionMethod.STRUCTURAL
+    return AttributionMethod.REFLECTIVE
 
 
 def supports_intervention(caps: EnvCapabilities, kind: InterventionKind) -> bool:
@@ -81,6 +88,7 @@ def supports_intervention(caps: EnvCapabilities, kind: InterventionKind) -> bool
 
 
 def require_method(caps: EnvCapabilities, method: AttributionMethod) -> None:
+    """Refuse a method the declaration contradicts, which today means structural only."""
     if method not in permitted_methods(caps):
         raise CapabilityError(
             f"environment {caps.name!r} cannot support {method.value} attribution; "
@@ -89,13 +97,23 @@ def require_method(caps: EnvCapabilities, method: AttributionMethod) -> None:
 
 
 def attest(caps: EnvCapabilities, method: AttributionMethod, **fields: Any) -> AttributionEvidence:
-    """Build evidence that names the method that actually ran, or refuse to build it."""
+    """Evidence stamped with the method that ran, refused if the declaration rules it out.
+
+    Optional. `AttributionEvidence` is a public model and the engine builds it
+    without coming through here, so this catches your own mistakes and nobody
+    else's.
+    """
     require_method(caps, method)
     return AttributionEvidence(method=method, **fields)
 
 
 def audit_attributions(attributions: Iterable[Attribution], caps: EnvCapabilities) -> list[str]:
-    """Attributions claiming more than the adapter can deliver, one line each."""
+    """Attributions the declaration contradicts, one line each.
+
+    Only structural claims can be caught. A causal claim against an adapter that
+    never re-runs anything is just as wrong and there is nothing here to catch it
+    with, so run the honesty check as well.
+    """
     allowed = permitted_methods(caps)
     return [
         f"{a.cluster_id}/{a.component_id} claims {a.evidence.method.value} "
@@ -107,6 +125,7 @@ def audit_attributions(attributions: Iterable[Attribution], caps: EnvCapabilitie
 
 
 def require_attributions_honest(attributions: Iterable[Attribution], caps: EnvCapabilities) -> None:
+    """`audit_attributions` as an exception. Call it yourself; the pipeline does not."""
     violations = audit_attributions(attributions, caps)
     if violations:
         raise CapabilityError("\n".join(violations))
@@ -126,7 +145,7 @@ def capability_summary(caps: EnvCapabilities) -> str:
     ]
     have = ", ".join(flags) if flags else "none"
     return (
-        f"{caps.name}: {have}; max attribution method "
+        f"{caps.name}: {have}; declared attribution ceiling "
         f"{best_available_method(caps).value}; parallel {caps.max_parallel}"
     )
 

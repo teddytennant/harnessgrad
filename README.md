@@ -6,9 +6,9 @@ harnessgrad measures which of those components caused a failure instead of askin
 to guess.
 
 This tree is M1 and nothing else. M1 is the attribution engine plus the fault injection
-that gives it ground truth to be scored against. There is no editor, no acceptance gate,
-no regression predictor, and no search loop. SPEC.md has the whole design if you want to
-know where it goes next.
+that gives it ground truth to score against. There is no editor, no acceptance gate, no
+regression predictor, and no search loop. SPEC.md has the whole design if you want to know
+where it goes next.
 
 ## Install
 
@@ -24,18 +24,32 @@ uv sync --extra embed
 
 ## Run
 
-The M1 report. Offline, no API key, about three seconds:
+The M1 report. Offline, no API key, about seven seconds:
 
 ```
 uv run harnessgrad report attribution
 ```
 
 It damages one component at a time in a known-good harness, runs the suite, attributes
-each resulting failure three ways, and prints a confusion matrix per method plus a
-comparison table. On the built-in mock, over 65 failure clusters from 55 faults that
-changed an outcome: provenance mass alone names the right component 0% of the time, the
-offline stand-in diagnoser 27.9%, and the counterfactual probe 100% at 8.5 rollout
-equivalents per cluster. Read the next section before you believe the last of those.
+each resulting failure three ways, and scores every arm against the component it knows was
+damaged. The last run: 480 faults planned across 11 mutators, 380 built, 205 of those live
+in the sense that at least one task failed under them, over 15 components and all 10
+component kinds. That produced 241 failure clusters and 394 cluster-task pairs.
+
+Top-1 accuracy on naming the damaged component:
+
+| arm | component | step | cost |
+|---|---|---|---|
+| provenance mass alone | 38.8% | 31.9% | free |
+| offline stand-in diagnoser | 47.5% | 41.5% | one call per cluster |
+| counterfactual probe | 84.5% | 82.8% | 9.2 rollout equivalents per cluster |
+
+The step column is over the 354 pairs whose failing check is tied to a span at all. The
+probe cleared 81 components across 27 clusters and never cleared the guilty one, counted
+over the 214 clusters where it bought trials on the guilty one at all. The free rule-out
+("this component contributed no bytes, so it cannot have caused this span") excluded the
+damaged component in 10 of 241 clusters. The spec calls that direction exact. This run says
+it is not.
 
 The other commands:
 
@@ -56,20 +70,25 @@ uv run pytest
 
 A harness is a git tree of typed components, one file each. A rollout emits spans, and
 every span carries a byte-range map from the rendered prompt back to the component that
-wrote each byte. A component that contributed nothing to a span could not have caused
-what that span did. That direction is exact and free.
+wrote each byte. A component that contributed nothing to a span could not have caused what
+that span did. That direction is free, and it is exact as long as the renderer is telling
+the truth, which is why `harnessgrad init` reads the bytes each segment claims and checks
+they really are that component's text.
 
 Blame is then assigned in three passes of increasing cost. Provenance mass ranks the
-components that were in the room. One diagnoser call per cluster reorders that list, and
-it is treated as an importance sampler over which probes to buy, not as a verdict. Then
-the top few suspects get measured: change one component, re-run, count how often the
-outcome flips, and report a Wilson interval. Only a component whose interval clears zero
-produces a gradient. Components the probe cleared are recorded too, because those are the
-labeled negatives, and they are how you find out the engine is lying.
+components that were in the room. One diagnoser call per cluster reorders that list, and it
+is treated as an importance sampler over which probes to buy, not as a verdict. Then the
+top few suspects get measured: damage one of them on a harness where the task still passes,
+re-run, and see whether that alone reproduces the failure. Count how often it does and
+report a Wilson interval. A gradient needs the lower bound of that interval above 0.2 over
+at least three trials, on a cluster with at least three distinct tasks. One flip out of one
+trial clears zero on its own, so clearing zero is not enough to be worth anything.
+Components the probe cleared are recorded too, because those are the labeled negatives, and
+they are how you find out the engine is lying.
 
-`harnessgrad.env.mock` is a deterministic environment whose causality is written down in
-a table, so the true effect of an injected fault can be computed without running anything
-and compared against what the engine recovered. That comparison is the M1 deliverable.
+`harnessgrad.env.mock` is a deterministic environment whose causality is written down in a
+table, so the true effect of an injected fault can be computed without running anything and
+compared against what the engine recovered. That comparison is the M1 deliverable.
 
 More detail in [docs/attribution.md](docs/attribution.md). The on-disk harness contract is
 [docs/harness-layout.md](docs/harness-layout.md). Pointing this at your own domain is
@@ -81,35 +100,21 @@ Everything above ran against the mock. Nothing here has run against a real agent
 tau2-bench adapter is written against a documented interface and has never been executed
 against the package.
 
-The causal arm's 100% is a tautology, not a measurement. The probe restores a suspect
-component to its original text, and the fault was made by damaging exactly one component,
-so restoring an innocent component is a byte-identical no-op and restoring the guilty one
-rebuilds the known-good harness. The probe and the injection are exact inverses, so the
-probe cannot be wrong here. Getting a real number means probing by damage against the
-intact harness, or using `perturb`, which is wired end to end and which the report never
-buys. The step-level column has the same defect: ground truth and the causal arm end up
-calling the same function on the same inputs, so step accuracy equals component accuracy
-by construction. Ignore the Who&When comparison printed under that table.
+The diagnoser in the reflective arm is a keyword stand-in, not a language model. Read 47.5%
+as a floor for that arm, not as a measurement of any model.
 
-Coverage is narrow. Of 11 mutators, 2 ever produced a fault that changed an outcome, and
-both work by deleting the one line the mock actually reads. 155 of 210 built faults
-changed nothing at all. So the matrix covers 7 of 13 components and one damage mode,
-which is ablation, and the subtle mutations that a real attributor would struggle with
-contributed nothing.
+The suite is small and the trials are few. The mock declares itself deterministic, so seeds
+collapse to one. Every blame in the causal arm has at least one counterfactual behind it,
+but only 1.6 trials on average, which is under the floor a causal verdict needs. The
+ranking is measured. The verdict usually is not. Most clusters have a single task, and 37
+of 241 clear the three-task consensus gate.
 
-The intervals are thin. The mock declares itself deterministic, so seeds collapse to one,
-and most clusters have a single task. More than half the causal verdicts rest on one
-trial, where a Wilson lower bound clears zero after a single flip. The clean exoneration
-record comes from the 10 clusters that had four supporting tasks, and under a probe that
-cannot be wrong it is not evidence of much.
+Coverage is uneven. All 11 mutators landed at least one live fault, but 175 of the 380
+built faults changed the text and no task noticed, and 100 more were declined by a mutator
+that read the text and found nothing to change. Two mutators, `invert_config_bool` and
+`truncate_description`, produced 100 of the 205 live faults. `misorder_instructions`
+produced 5 out of 80 planned, so reordering is barely exercised at all.
 
-The structural prior scores 0% top-1 here. That is not noise: the mutators shrink the
-component they damage and mass ranks by size, so damaging a component pushes it down the
-list. Only the rule-out direction is demonstrated.
-
-Some docstrings still claim more than the code does. `attest` and `audit_attributions` in
-`env/capabilities.py` have no call sites in the pipeline. The engine builds `Gradient`
-directly rather than through the consensus helper, so the minimum-support rule is enforced
-by the pydantic validator alone. `verify_rollout` is never called. And the adapter honesty
-check catches an adapter that reports every component on every span, but not one that
-reports plausible byte ranges attributed to the wrong components.
+The step column carries nothing of its own on this suite. All three arms localize with the
+same function, and on this environment the first unsatisfied span is always the span the
+damage first broke, so step accuracy is component accuracy restricted to the labeled pairs.
