@@ -16,9 +16,11 @@ from collections.abc import Sequence
 from rich.console import Console
 from rich.table import Table
 
-from harnessgrad.report.attribution import M1Result
+from harnessgrad.report.attribution import BASIS_LABEL, M1Result
+from harnessgrad.types import BlameBasis
 
 __all__ = [
+    "basis_table",
     "caveat_table",
     "confusion_table",
     "coverage_table",
@@ -41,19 +43,44 @@ _ARM_LABEL = {
 
 
 def headline(result: M1Result) -> str:
+    """One line per arm, and for an arm that probed, the number its probe decided.
+
+    An arm that bought trials is quoted on the blames its own probe separated,
+    not on every blame it emitted, because the rest were settled by the free
+    prior with a trial count attached. The mixed figure follows on its own line
+    so nobody has to go looking for it.
+    """
     m = result.metrics
     if not m:
         return "no arms ran"
-    parts = [f"{_ARM_LABEL.get(a.arm, a.arm)} {a.component_accuracy:.1%}" for a in m]
-    n = m[0].n_pairs
-    return f"component level over {n} cluster-task pairs: " + ", ".join(parts)
+    parts = []
+    tail = []
+    for arm in m:
+        label = _ARM_LABEL.get(arm.arm, arm.arm)
+        decided = result.decided_by_probe(arm.arm)
+        if decided is None or decided.pairs == arm.n_pairs:
+            parts.append(f"{label} {arm.component_accuracy:.1%} of {arm.n_pairs}")
+            continue
+        parts.append(f"{label} {decided.accuracy:.1%} of the {decided.pairs} its probe decided")
+        rest = [
+            f"{BASIS_LABEL[row.basis]} {row.hits}/{row.pairs}"
+            for row in result.basis_for(arm.arm)
+            if row.basis != BlameBasis.PROBE.value
+        ]
+        tail.append(
+            f"{label} over all {arm.n_pairs} pairs is {arm.component_accuracy:.1%}, "
+            f"which folds in " + ", ".join(rest)
+        )
+    return "\n".join(["component level: " + ", ".join(parts), *tail])
 
 
 def summary_table(result: M1Result) -> Table:
     table = Table(
         title="Attribution against injected ground truth",
         caption=(
-            "component: the arm's top suspect is the component that was damaged. "
+            "component: the arm's top suspect is the component that was damaged, over every "
+            "blame however it was settled, which for a probing arm is not its causal number; "
+            "see what settled each blame below. "
             "gated: the same, over clusters with three or more distinct tasks. "
             "reachable: the damaged component was on the candidate list at all, which is "
             "this arm's ceiling. span: the shared localizer named the span where the damage "
@@ -212,10 +239,9 @@ def probe_table(result: M1Result) -> Table | None:
         title="Probe spend, and how much of the arm it actually paid for",
         caption=(
             "trials/blame is the number of counterfactual trials bought on the component the "
-            "arm went on to blame, averaged over the clusters where it bought any. The last "
-            "two columns split the arm's accuracy by whether its blame had a probe behind it. "
-            "A blame with no trials is a guess carried up from the free signals and it is "
-            "sitting inside the headline number."
+            "arm went on to blame, averaged over the clusters where it bought any. Trials are "
+            "what the arm spent, not what it learned: the table below splits the same clusters "
+            "by whether those trials settled anything."
         ),
         caption_justify="left",
     )
@@ -225,8 +251,6 @@ def probe_table(result: M1Result) -> Table | None:
     table.add_column("blame measured", justify="right")
     table.add_column("trials/blame", justify="right")
     table.add_column("rollouts", justify="right")
-    table.add_column("measured blame", justify="right")
-    table.add_column("guessed blame", justify="right")
     for arm in rows:
         table.add_row(
             _ARM_LABEL.get(arm.arm, arm.arm),
@@ -235,8 +259,37 @@ def probe_table(result: M1Result) -> Table | None:
             f"{arm.blame_measured}/{arm.clusters}",
             f"{arm.trials_per_blame:.1f}",
             f"{arm.rollouts:.1f}",
-            _share(arm.measured_accuracy, arm.measured_pairs),
-            _share(arm.guessed_accuracy, arm.guessed_pairs),
+        )
+    return table
+
+
+def basis_table(result: M1Result) -> Table | None:
+    """Accuracy split by what settled the blame, which is the causal number's fine print."""
+    if not result.blame_basis:
+        return None
+    table = Table(
+        title="What settled each blame",
+        caption=(
+            "a blame is causal only on the first row. On the second, two or more candidates "
+            "flipped at the identical top rate, which is one measurement and not a ranking, so "
+            "the free structural prior chose between them. The third is the clusters where no "
+            "intervention reproduced the failure at all and the fourth is the blames no trial "
+            "was ever bought on. Only the first row's accuracy is the probe's."
+        ),
+        caption_justify="left",
+    )
+    table.add_column("arm", style="bold")
+    table.add_column("settled by")
+    table.add_column("clusters", justify="right")
+    table.add_column("pairs", justify="right")
+    table.add_column("component", justify="right")
+    for row in result.blame_basis:
+        table.add_row(
+            _ARM_LABEL.get(row.arm, row.arm),
+            BASIS_LABEL.get(row.basis, row.basis),
+            str(row.clusters),
+            str(row.pairs),
+            _share(row.accuracy, row.pairs),
         )
     return table
 
@@ -379,6 +432,8 @@ def _preamble(result: M1Result) -> Sequence[str]:
 
 def render(result: M1Result, console: Console | None = None) -> None:
     out = console or Console()
+    out.print(headline(result))
+    out.print()
     for line in _preamble(result):
         out.print(line)
     for coverage in (coverage_table(result), kind_table(result)):
@@ -393,6 +448,7 @@ def render(result: M1Result, console: Console | None = None) -> None:
     optional: tuple[Table | None, ...] = (
         rule_out_table(result),
         probe_table(result),
+        basis_table(result),
         exoneration_table(result),
         top_confusions_table(result),
     )

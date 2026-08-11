@@ -327,6 +327,7 @@ class CounterfactualProber:
         task_ids: Sequence[str],
         *,
         objective: ProbeObjective | None = None,
+        exhaustive: bool = False,
     ) -> list[ProbeCampaign]:
         """Cheapest divergence first, so a spent budget still bought several answers."""
         ordered = sorted(
@@ -343,7 +344,9 @@ class CounterfactualProber:
             if self.rollouts_spent + estimate > self.budget.max_rollout_equivalents:
                 self.skipped.append(intervention)
                 continue
-            campaigns.append(await self.probe(intervention, task_ids, objective=objective))
+            campaigns.append(
+                await self.probe(intervention, task_ids, objective=objective, exhaustive=exhaustive)
+            )
         self.skipped.extend(ordered[self.budget.max_probes :])
         return campaigns
 
@@ -353,7 +356,17 @@ class CounterfactualProber:
         task_ids: Sequence[str],
         *,
         objective: ProbeObjective | None = None,
+        exhaustive: bool = False,
     ) -> ProbeCampaign:
+        """One intervention, every seed the budget allows or as few as settle it.
+
+        `exhaustive` turns the early stop off and buys every seed round before
+        deciding. It costs more and it buys resolution: two interventions that
+        both stopped at the first look on the same flip rate are not the same
+        measurement, they are two measurements that stopped too early to differ.
+        On a deterministic environment there is only one seed round, so this is
+        the same campaign at the same price.
+        """
         if intervention.kind == "perturb" and not self.supports_injection:
             raise ValueError(
                 "environment does not support span injection, so perturb is not a probe"
@@ -386,6 +399,8 @@ class CounterfactualProber:
                     flipped_tasks.append(task.id)
 
             if rounds < self.min_rounds:
+                continue
+            if exhaustive and rounds < len(self.seeds):
                 continue
             decision = self.rule.decide(successes, trials, rounds - self.min_rounds + 1)
             if decision != StopReason.CONTINUE:

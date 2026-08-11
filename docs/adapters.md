@@ -83,9 +83,17 @@ on every span. That adapter never contradicts anything and quietly turns every g
 downstream into whole-harness credit. `degraded` means you did not claim provenance, which
 is honest. `dishonest` fails the command.
 
-Know its limits. It compares component sets and byte counts, not the bytes themselves, so
-an adapter that emits plausible ranges attributed to the wrong components passes. Getting
-the ranges right is on you.
+It reads the bytes, both ways. Every segment is opened and compared against
+`harness.read(cid)`, so ranges attributed to the wrong component are caught rather than
+assumed right. The prompt is also read for component text that no segment claimed, so an
+adapter that renders a component and leaves it off the mask is caught too, which nothing
+that only inspects the mask can do.
+
+Know its limits. Both halves of that comparison are yours: the segments and the
+`request["prompt"]` they index. An adapter that reports a prompt rebuilt from its own mask
+agrees with every check in the file. That is the other reason to put the exact rendered
+text in `span.request["prompt"]` rather than a reconstruction. It also cannot tell a
+renderer that summarizes a component from one that mislabels it, so it condemns both.
 
 ## The cheap path is not the valuable path
 

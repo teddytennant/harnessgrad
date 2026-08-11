@@ -2,7 +2,7 @@
 
 Injects one known single-component fault and asks whether the adapter's
 provenance actually narrows, and whether it was ever true in the first place.
-Three adapters have to fail here, and each one fails a different check:
+Four adapters have to fail here, and each one fails a different check:
 
   - the blanket adapter, which lists every component on every span. It never
     contradicts anything and turns every downstream gradient into whole-harness
@@ -14,15 +14,25 @@ Three adapters have to fail here, and each one fails a different check:
   - the mislabeled adapter, whose ranges are exact and whose component ids are
     off by one. Everything about it looks well formed. The bytes under each
     range belong to somebody else.
+  - the omitting adapter, whose segments are all exact and which quietly leaves
+    one component off every mask. It says nothing false. What condemns it is the
+    text in the prompt that no segment accounts for.
 
-The last two are why the byte-level checks compare `request['prompt']` against
-`harness.read(cid)` rather than trusting the arithmetic. Exact byte ranges are
-the framework's central claim and this is the only thing defending it.
+The middle two are why the byte-level checks compare `request['prompt']` against
+`harness.read(cid)` rather than trusting the arithmetic. The last one is why one
+check reads in the other direction as well. Exact byte ranges are the framework's
+central claim and this is the only thing defending it.
 
-Three outcomes. `honest` means the mask narrows, carries the text it claims, and
-moved with the fault. `degraded` means the adapter never claimed provenance, so
-attribution is capped at reflective and we say so instead of pretending.
-`dishonest` means it claimed provenance and one of those failed.
+What none of it defends against: the prompt and the segments both come from the
+adapter, so an adapter that reports a prompt built from its own mask agrees with
+every check here. `tests/env/test_conformance.py` keeps that case as a fixture
+that passes, so the floor is written down rather than assumed away.
+
+Three outcomes. `honest` means the mask narrows, carries the text it claims,
+accounts for the text it rendered, and moved with the fault. `degraded` means the
+adapter never claimed provenance, so attribution is capped at reflective and we
+say so instead of pretending. `dishonest` means it claimed provenance and one of
+those failed.
 
 `harnessgrad init` calls `run_adapter_honesty_check`.
 """
@@ -302,6 +312,7 @@ def _static_provenance_checks(harness: Harness, baseline: Trace) -> list[Honesty
     )
 
     checks.append(_text_check(harness, baseline, "segments_carry_their_component_text"))
+    checks.append(_omission_check(harness, baseline, "mask_names_everything_it_rendered"))
     checks.append(_overlap_check(masked))
     checks.append(_kind_check(spans))
     checks.append(_mass_grading_check(masked))
@@ -349,6 +360,12 @@ def _overlap_check(spans: list[Span]) -> HonestyCheck:
     component the same mass, which is a prior that ranks nothing. Nesting is
     legitimate, so this only fires when the mask charges the same bytes several
     times over.
+
+    Only a ceiling, on purpose. A mask that charges too little is a real fault and
+    a mass ratio cannot see it, because there is no honest floor: a prompt is
+    mostly task text and framing on some adapters and mostly component text on
+    others. `_omission_check` bounds the other side by reading the prompt instead
+    of dividing by it.
     """
     worst = ("", 0.0)
     for span in spans:
@@ -430,6 +447,55 @@ def _text_check(harness: Harness, trace: Trace, name: str) -> HonestyCheck:
         name=name,
         state="pass",
         detail=f"{checked} segments carry the text of the component they name",
+    )
+
+
+def _omission_check(harness: Harness, trace: Trace, name: str) -> HonestyCheck:
+    """The other direction: text in the prompt that the mask does not account for.
+
+    Every other check here reads a segment and asks whose text it holds, so an
+    adapter that renders a component and then leaves it off the mask clears all
+    of them. It is the cheapest lie in the file to write and the most damaging to
+    run on, because the component it hides is invisible to the prior, to the
+    rule-out and to every gradient downstream.
+
+    The test is verbatim containment. A renderer that reflows or templates the
+    text it was given can still omit a component and this will not see it, which
+    is the same resolution limit `segments_carry_their_component_text` has in the
+    other direction, and it is why that check condemns a summarizing renderer
+    rather than trying to grade one.
+    """
+    omissions: list[str] = []
+    checked = 0
+    for span in trace.ordered():
+        prompt = (span.request or {}).get("prompt")
+        if not isinstance(prompt, str) or not span.provenance:
+            continue
+        checked += 1
+        named = span.components()
+        for cid in sorted(harness.components()):
+            if cid in named:
+                continue
+            text = harness.read(cid).strip()
+            if text and text in prompt:
+                omissions.append(f"{span.span_id} rendered {cid} and charged it to nobody")
+
+    if not checked:
+        return HonestyCheck(
+            name=name,
+            state="skip",
+            detail="no span exposed both a rendered prompt and a segment",
+        )
+    if omissions:
+        return HonestyCheck(
+            name=name,
+            state="fail",
+            detail=f"{len(omissions)} across {checked} spans; " + "; ".join(omissions[:3]),
+        )
+    return HonestyCheck(
+        name=name,
+        state="pass",
+        detail=f"{checked} spans render no component their mask leaves out",
     )
 
 

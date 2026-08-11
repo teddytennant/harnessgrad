@@ -322,22 +322,56 @@ def test_every_causal_attribution_carries_the_trials_behind_it(campaign: M1Resul
         assert campaign.metrics_for(free).trials == 0
 
 
-def test_the_causal_headline_says_how_much_of_it_was_measured(campaign: M1Result) -> None:
-    """Measured 241 of 241 causal blames with a probe behind them, 0 without.
+def test_the_causal_headline_says_how_much_of_it_the_probe_decided(campaign: M1Result) -> None:
+    """Measured 205 of 241 causal blames separated by the probe, 34 by a tie-break, 2 by nothing.
 
-    A causal blame the probe never bought a trial on is a free signal wearing the
-    causal arm's label, and it would still land in the arm's headline accuracy.
-    The split is printed either way, so a run where the probe budget runs out
+    A blame the probe could not separate is a guess with a trial count attached.
+    The split is printed either way, so a run where the probe stops separating
     cannot pass those off as measurements.
     """
     causal = campaign.metrics_for("causal")
-    assert causal.measured_pairs + causal.guessed_pairs == causal.n_pairs
-    assert causal.measured_hits + causal.guessed_hits == causal.component_hits
-    assert causal.measured_pairs > 0
+    rows = campaign.basis_for("causal")
+    assert sum(r.pairs for r in rows) == causal.n_pairs
+    assert sum(r.hits for r in rows) == causal.component_hits
+    assert sum(r.clusters for r in rows) == causal.clusters
+
+    decided = campaign.decided_by_probe("causal")
+    assert decided is not None
+    assert decided.pairs < causal.n_pairs
+    # The mixed number is dragged down by blames the probe did not decide, which
+    # is the point of splitting it.
+    assert decided.accuracy > causal.component_accuracy
+
     for free in ("structural", "reflective"):
-        m = campaign.metrics_for(free)
-        assert m.measured_pairs == 0
-        assert m.guessed_pairs == m.n_pairs
+        assert campaign.decided_by_probe(free) is None
+        bases = campaign.basis_for(free)
+        assert [r.basis for r in bases] == ["unmeasured"]
+        assert bases[0].pairs == campaign.metrics_for(free).n_pairs
+
+
+def test_a_tie_among_equal_flippers_is_never_counted_as_causal(campaign: M1Result) -> None:
+    """The 34 clusters where two ablations both reproduced the failure at rate 1.0.
+
+    The prior chose between them and it was wrong every time, which is a fact
+    about this harness: the damaged component has lost bytes, so a byte-mass
+    prior lands on its intact sibling.
+    """
+    ties = [r for r in campaign.results if r.blame_basis == "tie_break"]
+    assert ties
+    assert all(r.arm == "causal" for r in ties)
+    assert all(r.blame_trials for r in ties)
+    row = next(r for r in campaign.basis_for("causal") if r.basis == "tie_break")
+    assert row.clusters == len(ties)
+    assert row.hits == sum(len(r.task_ids) for r in ties if r.component_hit)
+
+    # One pair of components, both directions, and the prior lands on the wrong
+    # one every time: the damaged component is the one that lost bytes.
+    assert {(r.truth_component, r.blamed) for r in ties} == {
+        ("skill:refund_policy", "subagent:refund_desk"),
+        ("subagent:refund_desk", "skill:refund_policy"),
+    }
+    assert not any(r.component_hit for r in ties)
+    assert all(r.blamed_bytes > r.truth_bytes for r in ties)
 
 
 def test_gated_and_ungated_accuracy_are_reported_apart(campaign: M1Result) -> None:

@@ -8,20 +8,35 @@ answers assert both a case it gets right and a case it gets wrong.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+
 import pytest
 
 from harnessgrad.attribute.engine import (
     AttributionEngine,
+    AttributionReport,
     DamageProbe,
+    EngineWeights,
     ProbeStrategy,
     RestoreProbe,
 )
-from harnessgrad.attribute.probe import CounterfactualProber, reference_harness
+from harnessgrad.attribute.probe import (
+    CounterfactualProber,
+    ProbeCampaign,
+    ProbeObjective,
+    reference_harness,
+)
 from harnessgrad.attribute.reflective import ReflectiveRanker
 from harnessgrad.attribute.stats import StopReason
 from harnessgrad.env.mock import MockHarness
 from harnessgrad.trace.render import UNATTRIBUTED_ID
-from harnessgrad.types import AttributionMethod, TaskSuite
+from harnessgrad.types import (
+    AttributionMethod,
+    BlameBasis,
+    Harness,
+    Intervention,
+    TaskSuite,
+)
 from tests.attribute.conftest import (
     FAULT,
     FAULT_TASKS,
@@ -37,6 +52,10 @@ from tests.attribute.conftest import (
 WRONG_GUESS = hypotheses_json(
     ("system_rules:core", 0.9), ("skill:baggage_policy", 0.5), (FAULT, 0.3)
 )
+
+# Another component the prior puts in the first probe wave on this cluster, so a
+# scripted campaign for it is a campaign the engine would really have bought.
+RIVAL = "tool_schema:change_flight"
 
 
 def _prober(scenario: Scenario) -> CounterfactualProber:
@@ -383,3 +402,168 @@ async def test_probing_stops_at_the_first_wave_that_reproduces_anything(
     assert flipped
     assert len(report.campaigns) % 2 == 0
     assert len(report.campaigns) <= 2 * engine.max_waves
+
+
+# --------------------------------------------------------------------------
+# What decided the blame, and what only paid for it
+# --------------------------------------------------------------------------
+
+
+class ScriptedProber(CounterfactualProber):
+    """Flip rates chosen by the test instead of measured.
+
+    Real ties on the mock suite need a whole campaign to reach, and the thing
+    under test here is what the engine does with a tie, not how one arises.
+    `against` returns self so the damage strategy cannot swap the script out.
+    """
+
+    def __init__(
+        self,
+        scenario: Scenario,
+        rates: Mapping[str, float],
+        *,
+        settled: Mapping[str, float] | None = None,
+        seeds: int = 1,
+    ) -> None:
+        super().__init__(scenario.env, scenario.harness, scenario.suite)
+        self.rates = dict(rates)
+        self.settled = dict(settled or {})
+        self.seeds = list(range(seeds))
+        self.exhaustive_calls = 0
+
+    def against(
+        self, harness: Harness, *, objective: ProbeObjective | None = None
+    ) -> CounterfactualProber:
+        return self
+
+    async def probe_many(
+        self,
+        interventions: Sequence[Intervention],
+        task_ids: Sequence[str],
+        *,
+        objective: ProbeObjective | None = None,
+        exhaustive: bool = False,
+    ) -> list[ProbeCampaign]:
+        if exhaustive:
+            self.exhaustive_calls += 1
+        rates = self.settled if exhaustive else self.rates
+        return [
+            ProbeCampaign(
+                intervention=i,
+                flip_rate=rates[i.component_id],
+                n_trials=3,
+                n_seeds=len(self.seeds) if exhaustive else 1,
+                decision=StopReason.CAUSAL if rates[i.component_id] > 0 else StopReason.CLEARED,
+            )
+            for i in interventions
+            if i.component_id in rates
+        ]
+
+
+async def _scripted(scenario: Scenario, prober: ScriptedProber) -> AttributionReport:
+    engine = AttributionEngine(
+        ranker=ReflectiveRanker(client=FakeLLM([WRONG_GUESS])), prober=prober, top_k=4
+    )
+    return await engine.attribute(
+        scenario.cluster, scenario.traces, verdicts=scenario.verdicts, universe=scenario.universe
+    )
+
+
+def test_a_guess_cannot_outrank_a_measurement_at_any_size() -> None:
+    """The arithmetic that used to falsify the docstring, kept as the regression.
+
+    An unmeasured_ceiling of 0.5 scaled the guesses alone, so the cap only held
+    against flip rates above 0.5. A prior of 0.95 scored 0.475 and a measured 1/3
+    scored 0.333, and the guess won.
+    """
+    w = EngineWeights()
+    assert 0.95 * w.unmeasured_ceiling > 1 / 3  # the old scale, still true
+    assert w.guessed_score(0.95) < w.measured_score(1 / 3)
+    assert w.guessed_score(1.0) <= w.measured_score(0.0)
+    assert w.measured_score(1.0) == 1.0
+
+
+async def test_a_confident_guess_ranks_below_a_third_of_a_flip(scenario: Scenario) -> None:
+    prober = ScriptedProber(scenario, {FAULT: 1 / 3})
+    report = await _scripted(scenario, prober)
+    guesses = [a for a in report.attributions if a.evidence.method is not AttributionMethod.CAUSAL]
+
+    assert report.attributions[0].component_id == FAULT
+    assert guesses
+    # The diagnoser named system_rules:core at 0.9, which is what used to win.
+    assert max(a.evidence.confidence or 0.0 for a in guesses) >= 0.9
+    assert min(a.score for a in report.attributions[:1]) > max(a.score for a in guesses)
+
+
+async def test_even_a_measured_zero_ranks_above_every_guess(scenario: Scenario) -> None:
+    """A probe that found nothing still looked, which no free signal did."""
+    report = await _scripted(scenario, ScriptedProber(scenario, {FAULT: 0.0}))
+    ranks = {a.component_id: a.rank for a in report.attributions}
+    guesses = [a for a in report.attributions if a.evidence.method is not AttributionMethod.CAUSAL]
+
+    assert ranks[FAULT] == 1
+    assert all(a.rank > 1 for a in guesses)
+
+
+async def test_a_lone_flipper_is_a_blame_the_probe_decided(scenario: Scenario) -> None:
+    report = await _scripted(scenario, ScriptedProber(scenario, {FAULT: 1.0, RIVAL: 0.5}))
+
+    assert report.blame_basis is BlameBasis.PROBE
+    assert report.attributions[0].component_id == FAULT
+    assert "the only campaign at that rate" in report.attributions[0].evidence.rationale
+
+
+async def test_two_candidates_at_the_same_rate_are_one_measurement(scenario: Scenario) -> None:
+    """Both flipped every trial, so the ordering below is the free prior's."""
+    prober = ScriptedProber(scenario, {FAULT: 1.0, RIVAL: 1.0})
+    report = await _scripted(scenario, prober)
+    bases = {a.component_id: a.evidence.basis for a in report.attributions}
+
+    assert report.blame_basis is BlameBasis.TIE_BREAK
+    assert bases[FAULT] is BlameBasis.TIE_BREAK
+    assert bases[RIVAL] is BlameBasis.TIE_BREAK
+    # Nothing more to buy: the script already ran every seed the prober has.
+    assert prober.exhaustive_calls == 0
+
+
+async def test_a_campaign_where_nothing_flipped_is_not_a_tie(scenario: Scenario) -> None:
+    report = await _scripted(scenario, ScriptedProber(scenario, {FAULT: 0.0, RIVAL: 0.0}))
+
+    assert report.blame_basis is BlameBasis.NO_FLIP
+    assert all(
+        a.evidence.basis is BlameBasis.NO_FLIP
+        for a in report.attributions
+        if a.evidence.method is AttributionMethod.CAUSAL
+    )
+
+
+async def test_a_tie_buys_the_seed_rounds_the_early_stop_skipped(scenario: Scenario) -> None:
+    """The tie-break that spends instead of falling through to the prior.
+
+    Two campaigns stopped at the first look on the same flip rate. That is two
+    measurements that stopped too early to differ, so the engine reopens both and
+    pays for every seed the environment offers.
+    """
+    prober = ScriptedProber(
+        scenario,
+        {FAULT: 1.0, RIVAL: 1.0},
+        settled={FAULT: 1.0, RIVAL: 0.4},
+        seeds=5,
+    )
+    report = await _scripted(scenario, prober)
+
+    assert prober.exhaustive_calls == 1
+    assert report.blame_basis is BlameBasis.PROBE
+    assert report.attributions[0].component_id == FAULT
+    assert report.attributions[0].evidence.n_seeds == 5
+
+
+async def test_the_real_campaign_blames_by_probe_on_this_cluster(scenario: Scenario) -> None:
+    """No script. The default arm on the fixture cluster separates its suspect."""
+    report = await _engine(scenario).attribute(
+        scenario.cluster, scenario.traces, verdicts=scenario.verdicts, universe=scenario.universe
+    )
+    rates = sorted(c.flip_rate for c in report.campaigns if c.flip_rate > 0.0)
+
+    assert report.blame_basis is BlameBasis.PROBE
+    assert len(rates) == len(set(rates))

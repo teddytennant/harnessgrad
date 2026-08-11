@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import re
-
 from harnessgrad.report import (
     M1Result,
+    basis_table,
     caveat_table,
     confusion_table,
     coverage_table,
@@ -96,8 +95,15 @@ def test_the_probe_spend_table_reports_trials(campaign: M1Result) -> None:
     headers = [str(col.header) for col in table.columns]
     assert "trials" in headers
     assert "trials/blame" in headers
-    assert "measured blame" in headers
-    assert "guessed blame" in headers
+
+
+def test_the_basis_table_separates_the_probe_from_the_prior(campaign: M1Result) -> None:
+    table = basis_table(campaign)
+    assert table is not None
+    assert table.row_count == len(campaign.blame_basis)
+    text = to_text(campaign, width=150)
+    assert "What settled each blame" in text
+    assert "prior broke a tie among equal flippers" in text
 
 
 def test_the_exoneration_table_states_what_it_rests_on(campaign: M1Result) -> None:
@@ -138,10 +144,23 @@ def test_the_largest_confusions_are_listed_for_a_narrow_terminal(campaign: M1Res
     assert max(len(line) for line in text.splitlines()) <= 80
 
 
-def test_the_headline_names_every_arm_and_its_sample_size(campaign: M1Result) -> None:
-    line = headline(campaign)
-    assert "structural only" in line and "full causal probe" in line
-    assert re.search(r"over \d+ cluster-task pairs", line)
+def test_the_headline_quotes_a_probing_arm_on_what_its_probe_decided(
+    campaign: M1Result,
+) -> None:
+    text = headline(campaign)
+    assert "structural only" in text and "full causal probe" in text
+    decided = campaign.decided_by_probe("causal")
+    causal = campaign.metrics_for("causal")
+    assert decided is not None
+    # The number that leads is the probe's, and the mixed one is still printed.
+    assert f"{decided.accuracy:.1%} of the {decided.pairs} its probe decided" in text
+    assert f"over all {causal.n_pairs} pairs is {causal.component_accuracy:.1%}" in text
+    assert f"structural only {campaign.metrics_for('structural').component_accuracy:.1%}" in text
+
+
+def test_the_headline_leads_the_rendered_report(campaign: M1Result) -> None:
+    text = to_text(campaign, width=150)
+    assert text.startswith("component level:")
 
 
 def test_an_empty_result_still_renders() -> None:

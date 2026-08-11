@@ -44,6 +44,23 @@ Top-1 accuracy on naming the damaged component:
 | offline stand-in diagnoser | 47.5% | 41.5% | one call per cluster |
 | counterfactual probe | 84.5% | 82.8% | 9.2 rollout equivalents per cluster |
 
+The probe did not decide all of that. In 34 of the 241 clusters two candidates flipped at
+the identical top rate, so the free prior chose between them, and in 2 more nothing flipped
+at all. Those 36 pairs are wrong 36 times. Over the 358 pairs the probe separated on its
+own the causal arm is 93.0%; the 84.5% above averages the two. The report prints the split
+as its first line.
+
+The 34 ties are all the same two components, `skill:refund_policy` and
+`subagent:refund_desk`, and the prior picks the wrong one in both directions. Ablating
+either reproduces the same dead span, and the damaged one has lost bytes, so a byte-mass
+prior lands on its intact sibling every time.
+
+The engine tries to buy its way out of a tie before falling through to the prior: tied
+campaigns are reopened and charged for every seed round the early stop skipped. It changes
+nothing on this run, and it cannot, because the mock is deterministic and every tied
+cluster holds one task. Same 2222 rollout equivalents, same 84.5%. The tie here is not a
+sampling problem, it is two components that this measurement cannot tell apart.
+
 The step column is over the 354 pairs whose failing check is tied to a span at all. The
 probe cleared 81 components across 27 clusters and never cleared the guilty one, counted
 over the 214 clusters where it bought trials on the guilty one at all. The free rule-out
@@ -73,7 +90,9 @@ every span carries a byte-range map from the rendered prompt back to the compone
 wrote each byte. A component that contributed nothing to a span could not have caused what
 that span did. That direction is free, and it is exact as long as the renderer is telling
 the truth, which is why `harnessgrad init` reads the bytes each segment claims and checks
-they really are that component's text.
+they really are that component's text, and reads the prompt for component text that no
+segment claimed at all. Both directions, because an adapter that leaves a component off
+every mask says nothing false and hides it from everything downstream.
 
 Blame is then assigned in three passes of increasing cost. Provenance mass ranks the
 components that were in the room. One diagnoser call per cluster reorders that list, and it
@@ -107,7 +126,8 @@ The suite is small and the trials are few. The mock declares itself deterministi
 collapse to one. Every blame in the causal arm has at least one counterfactual behind it,
 but only 1.6 trials on average, which is under the floor a causal verdict needs. The
 ranking is measured. The verdict usually is not. Most clusters have a single task, and 37
-of 241 clear the three-task consensus gate.
+of 241 clear the three-task consensus gate. A trial count is not the same as a decision,
+which is why 36 blames with trials behind them are reported outside the causal number.
 
 Coverage is uneven. All 11 mutators landed at least one live fault, but 175 of the 380
 built faults changed the text and no task noticed, and 100 more were declined by a mutator

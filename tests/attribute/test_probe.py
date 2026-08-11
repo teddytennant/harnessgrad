@@ -467,3 +467,28 @@ async def test_a_span_with_no_opinion_about_itself_falls_back_to_the_verdict(
     )
     assert campaign.flip_rate == 1.0
     assert campaign.decision is not StopReason.CLEARED
+
+
+async def test_an_exhaustive_campaign_buys_the_seeds_the_early_stop_skipped(
+    scenario: Scenario,
+) -> None:
+    """Same flip rate, more trials behind it, so the interval separates further.
+
+    This is what a tie among equal flippers is allowed to spend. Two campaigns
+    that both stopped at the first look on the same rate have not been shown to
+    be the same size, only to have stopped at the same place.
+    """
+    prober = CounterfactualProber(
+        scenario.env, scenario.harness, scenario.suite, respect_determinism=False
+    )
+    intervention = Intervention(component_id=FAULT, kind="restore")
+
+    quick = await prober.probe(intervention, FAULT_TASKS)
+    full = await prober.probe(intervention, FAULT_TASKS, exhaustive=True)
+
+    assert quick.n_seeds == 3
+    assert full.n_seeds == len(prober.seeds) == 5
+    assert full.n_trials > quick.n_trials
+    assert full.flip_rate == quick.flip_rate == 1.0
+    assert full.ci_low > quick.ci_low
+    assert full.decision is StopReason.CAUSAL

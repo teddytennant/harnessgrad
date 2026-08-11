@@ -38,8 +38,9 @@ because the chain rule pins the other predecessors at their current values.
 
 Its output contract is a ranked hypothesis list with confidences, explicitly not a verdict.
 It is an importance sampler over which probes to purchase. Scores from this pass and the
-structural pass are scaled into the bottom half of the range, so no guess can outrank a
-measured flip rate however confident it sounded.
+structural pass land in `[0, 0.5]` and every measured flip rate lands in `[0.5, 1]`, so no
+guess outranks a measurement however confident it sounded, and a flip rate of zero still
+outranks the best guess. The probe looked. Nothing else did.
 
 The report ships with `KeywordDiagnoser`, which is not a model and does not pretend to be
 one. It matches words in the failing check against words in component ids and breaks ties
@@ -85,9 +86,18 @@ made against a recording proxy cannot later be read as a causal measurement.
 mock harness, where the effect of each fault can be derived from a table without running
 anything, and scores the three arms against that.
 
-The result is 0% / 27.9% / 100% at component level. The 100% is guaranteed by construction:
-the probe restores a component to its original text and the fault was made by damaging
-exactly one component, so probe and injection are exact inverses. Step level equals
-component level for the same reason. The honest reading of the M1 run is that the pipeline
-runs end to end and the plumbing is right, not that the causal layer has been shown to
-beat anything. The full list of caveats is in the README.
+The result is 38.8% / 47.5% / 84.5% at component level over 394 cluster-task pairs.
+
+The causal arm ablates a candidate on the reference harness and asks whether that alone
+reproduces the failing step, which is a question that can come out wrong, and does. An
+earlier round measured it by restoring the blamed component instead: that rebuilds the
+intact harness byte for byte, so the 100% it scored was arithmetic and not a result.
+
+84.5% is still two numbers averaged. 93.0% of the 358 pairs where one candidate flipped at
+a rate no other candidate matched, and 0 of the 36 where the probe could not separate the
+candidates and the free prior chose. `report attribution` prints those on separate rows,
+because a blame the probe did not decide is a guess with a trial count attached.
+
+The honest reading is that the causal arm is doing real work and the mock is a small
+deterministic suite with mostly single-task clusters. The full list of caveats is in the
+README.

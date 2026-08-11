@@ -25,6 +25,7 @@ __all__ = [
     "Attribution",
     "AttributionEvidence",
     "AttributionMethod",
+    "BlameBasis",
     "Check",
     "CheckSeverity",
     "ClusterSignature",
@@ -608,6 +609,22 @@ class AttributionMethod(StrEnum):
     CAUSAL = "causal"
 
 
+class BlameBasis(StrEnum):
+    """What separated this component from the rest, which is not the same as the method.
+
+    `method` says which signals ran. This says which one settled the ordering. A
+    probe that flipped at the same rate as another probe measured something, but
+    it did not decide anything: the free prior did, and a blame the prior chose
+    among equal flippers is a guess with a trial count attached. The two are kept
+    apart so a headline can be computed over the blames the probe really decided.
+    """
+
+    PROBE = "probe"
+    TIE_BREAK = "tie_break"
+    NO_FLIP = "no_flip"
+    UNMEASURED = "unmeasured"
+
+
 class AttributionEvidence(_Model):
     """Which method actually ran, and the numbers it produced.
 
@@ -616,6 +633,7 @@ class AttributionEvidence(_Model):
     """
 
     method: AttributionMethod
+    basis: BlameBasis = BlameBasis.UNMEASURED
     provenance_bytes: int = 0
     sibling_components: list[str] = Field(default_factory=list)
     rationale: str = ""

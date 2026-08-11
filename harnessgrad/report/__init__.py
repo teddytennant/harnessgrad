@@ -6,11 +6,14 @@ against the mock environment, which is what makes the whole thing a test.
 
 from harnessgrad.report.attribution import (
     ARMS,
+    BASIS_LABEL,
+    BASIS_ORDER,
     INJECTION_KIND,
     INVERSE_PROBE,
     LOCALIZER,
     ArmMetrics,
     ArmResult,
+    BasisRow,
     CampaignConfig,
     Caveat,
     ConfusionRow,
@@ -23,6 +26,7 @@ from harnessgrad.report.attribution import (
     run_campaign,
 )
 from harnessgrad.report.render import (
+    basis_table,
     caveat_table,
     confusion_table,
     coverage_table,
@@ -40,11 +44,14 @@ from harnessgrad.report.standin import CallCounter, KeywordDiagnoser
 
 __all__ = [
     "ARMS",
+    "BASIS_LABEL",
+    "BASIS_ORDER",
     "INJECTION_KIND",
     "INVERSE_PROBE",
     "LOCALIZER",
     "ArmMetrics",
     "ArmResult",
+    "BasisRow",
     "CallCounter",
     "CampaignConfig",
     "Caveat",
@@ -54,6 +61,7 @@ __all__ = [
     "KeywordDiagnoser",
     "M1Result",
     "RuleOutAudit",
+    "basis_table",
     "caveat_table",
     "confusion_table",
     "coverage_table",

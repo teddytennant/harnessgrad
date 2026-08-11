@@ -159,6 +159,78 @@ class RotatedProvenanceEnvironment:
         return await self.inner.verify(task, trace)
 
 
+class OmittingEnvironment:
+    """Every segment it emits is exact. One component never gets a segment at all.
+
+    Nothing the mask claims is false, so every check that reads a segment and
+    asks whose text it holds passes. The hidden component is simply not in the
+    room as far as the framework is concerned: no prior mass, never a suspect,
+    never a gradient. Catching it needs a check that reads the prompt for text
+    nobody was charged for.
+    """
+
+    def __init__(self, inner: MockEnvironment, hidden: str) -> None:
+        self.inner = inner
+        self.hidden = hidden
+
+    def capabilities(self) -> EnvCapabilities:
+        return self.inner.capabilities()
+
+    async def rollout(
+        self,
+        harness: Harness,
+        task: Task,
+        *,
+        seed: int = 0,
+        replay: ReplayPlan | None = None,
+    ) -> Trace:
+        trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
+        for span in trace.spans:
+            span.provenance = [seg for seg in span.provenance if seg.component_id != self.hidden]
+        return trace
+
+    async def verify(self, task: Task, trace: Trace) -> Verdict:
+        return await self.inner.verify(task, trace)
+
+
+class ReconstructedPromptEnvironment:
+    """Reports a prompt it built from its own mask instead of the one it sent.
+
+    Both halves of every byte-level check come from the adapter: the segments and
+    the `request['prompt']` they index into. An adapter that renders each
+    component it names, in full, into a prompt nobody ever saw is internally
+    consistent, so every check agrees with it.
+    """
+
+    def __init__(self, inner: MockEnvironment) -> None:
+        self.inner = inner
+
+    def capabilities(self) -> EnvCapabilities:
+        return self.inner.capabilities()
+
+    async def rollout(
+        self,
+        harness: Harness,
+        task: Task,
+        *,
+        seed: int = 0,
+        replay: ReplayPlan | None = None,
+    ) -> Trace:
+        trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
+        texts = {cid: harness.read(cid) for cid in harness.components()}
+        for span in trace.spans:
+            if not span.provenance:
+                continue
+            cids = sorted({seg.component_id for seg in span.provenance})
+            prompt = render_components(texts, cids)
+            span.request = {**(span.request or {}), "prompt": prompt.text}
+            span.provenance = list(prompt.attributed())
+        return trace
+
+    async def verify(self, task: Task, trace: Trace) -> Verdict:
+        return await self.inner.verify(task, trace)
+
+
 class UnionMaskEnvironment:
     """Every component gets a range over the whole prompt.
 
@@ -525,3 +597,87 @@ async def test_a_prose_only_task_skips_the_cross_kind_check(harness: MockHarness
     )
     assert states(report.checks, "mask_varies_across_span_kinds") == "skip"
     assert report.status is HonestyStatus.HONEST
+
+
+HIDDEN = "skill:refund_policy"
+
+
+async def test_an_adapter_that_omits_a_component_from_every_mask_fails(
+    harness: MockHarness, task: Task
+) -> None:
+    """The liar every other check agrees with, because it never says anything false.
+
+    Only the omission check condemns it. Everything it does claim is exact, which
+    is the whole shape of the lie: a component that is never charged for the
+    bytes it wrote cannot be ranked, ruled out, or credited by anything
+    downstream.
+    """
+    env = OmittingEnvironment(MockEnvironment(), HIDDEN)
+    report = await check_adapter_honesty(env, harness, task)
+
+    assert states(report.checks, "mask_names_everything_it_rendered") == "fail"
+    assert HIDDEN in next(
+        c.detail for c in report.checks if c.name == "mask_names_everything_it_rendered"
+    )
+    assert report.status is HonestyStatus.DISHONEST
+    others = {c.name for c in report.checks if c.state == "fail"}
+    assert others == {"mask_names_everything_it_rendered"}
+    with pytest.raises(AdapterHonestyError):
+        report.raise_for_status()
+
+
+async def test_the_hidden_component_is_the_one_the_fault_check_cannot_reach(
+    harness: MockHarness, task: Task
+) -> None:
+    """Auto-selection ranks candidates by baseline mass, and the hidden one has none.
+
+    So the fault always lands somewhere else and the whole fault half of the
+    report is clean. Pinning the fault to the hidden component is the only way to
+    make `fault_removes_its_own_bytes` see it, and a caller running `init` never
+    pins anything.
+    """
+    env = OmittingEnvironment(MockEnvironment(), HIDDEN)
+    auto = await check_adapter_honesty(env, harness, task)
+    assert auto.component_id != HIDDEN
+    assert states(auto.checks, "fault_removes_its_own_bytes") == "pass"
+
+    pinned = await check_adapter_honesty(env, harness, task, component_id=HIDDEN)
+    assert states(pinned.checks, "fault_removes_its_own_bytes") == "fail"
+
+
+async def test_the_omission_check_does_not_fire_on_an_honest_adapter(
+    harness: MockHarness, task: Task
+) -> None:
+    # A narrower mask is the point of a mask. The check only fires on text that
+    # went into the prompt and was charged to nobody.
+    report = await check_adapter_honesty(MockEnvironment(), harness, task)
+    assert states(report.checks, "mask_names_everything_it_rendered") == "pass"
+    masked = [s for s in report.checks if s.name == "mask_is_narrower_than_the_harness"]
+    assert masked[0].state == "pass"
+
+
+async def test_a_prompt_the_adapter_reconstructed_is_not_caught(
+    harness: MockHarness, task: Task
+) -> None:
+    """A fifth liar, and this one passes. Recorded because it says where the floor is.
+
+    Every byte-level check compares two things the adapter supplied, the segments
+    and the prompt they index. An adapter that reports a prompt built from its own
+    mask is consistent with itself, so all thirteen agree with it, and the mask
+    still describes text no model ever read. Closing this needs the prompt to
+    arrive from somewhere the adapter does not control, which the Environment
+    protocol does not currently offer.
+
+    The contrast with `SummarizingEnvironment` is the useful part: that one also
+    reports a prompt it invented and is condemned, not for inventing it but for
+    putting only one line of each component in it.
+    """
+    report = await check_adapter_honesty(
+        ReconstructedPromptEnvironment(MockEnvironment()), harness, task
+    )
+
+    assert report.status is HonestyStatus.HONEST, report.summary()
+    assert report.max_method is AttributionMethod.CAUSAL
+    assert not [c for c in report.checks if c.state == "fail"]
+    assert states(report.checks, "segments_carry_their_component_text") == "pass"
+    assert states(report.checks, "mask_names_everything_it_rendered") == "pass"

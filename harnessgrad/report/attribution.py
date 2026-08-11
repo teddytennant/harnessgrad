@@ -6,8 +6,13 @@ each of the three signals names the component that was actually damaged.
 Structural is free, reflective costs one diagnoser call per cluster, causal buys
 rollouts, and the table prices all three.
 
-Four rules this file follows, because breaking them produced numbers that could
+Five rules this file follows, because breaking them produced numbers that could
 not come out wrong.
+
+The causal number is the blames the probe separated. Two candidates that flipped
+at the identical top rate are one measurement, and whatever ordered them was not
+the probe, so those blames are scored on their own row instead of averaging into
+the causal column. Same for the clusters where nothing flipped at all.
 
 Localization is never measured by repairing the blamed component. Restoring the
 damaged component rebuilds the intact harness byte for byte, so diffing that run
@@ -52,6 +57,7 @@ from harnessgrad.predict.faultgen import (
 )
 from harnessgrad.report.standin import CallCounter, KeywordDiagnoser
 from harnessgrad.types import (
+    BlameBasis,
     ComponentKind,
     Environment,
     FailureCluster,
@@ -65,11 +71,14 @@ from harnessgrad.types import (
 
 __all__ = [
     "ARMS",
+    "BASIS_LABEL",
+    "BASIS_ORDER",
     "INJECTION_KIND",
     "INVERSE_PROBE",
     "LOCALIZER",
     "ArmMetrics",
     "ArmResult",
+    "BasisRow",
     "CampaignConfig",
     "Caveat",
     "ConfusionRow",
@@ -95,6 +104,24 @@ INJECTION_KIND = "substitute"
 INVERSE_PROBE = "restore"
 
 LOCALIZER = "first unsatisfied span of the cluster's terminal kind"
+
+# Every blame the campaign scores is reached one of these four ways, and only the
+# first is a blame the probe decided. Order is worst-evidence-last, which is also
+# the order the tables print.
+BASIS_ORDER: tuple[BlameBasis, ...] = (
+    BlameBasis.PROBE,
+    BlameBasis.TIE_BREAK,
+    BlameBasis.NO_FLIP,
+    BlameBasis.UNMEASURED,
+)
+
+BASIS_LABEL: dict[str, str] = {
+    BlameBasis.PROBE.value: "probe decided",
+    BlameBasis.TIE_BREAK.value: "prior broke a tie among equal flippers",
+    BlameBasis.NO_FLIP.value: "nothing flipped",
+    BlameBasis.UNMEASURED.value: "no trial bought",
+    "": "no suspect at all",
+}
 
 
 @dataclass(frozen=True)
@@ -133,6 +160,9 @@ class ArmResult(BaseModel):
     universe: int = 0
     ranked: list[str] = Field(default_factory=list)
     blamed: str = ""
+    blame_basis: str = ""
+    blamed_bytes: int = 0
+    truth_bytes: int = 0
     truth_rank: int | None = None
     span_hits: dict[str, bool] = Field(default_factory=dict)
     step_hits: dict[str, bool] = Field(default_factory=dict)
@@ -189,10 +219,6 @@ class ArmMetrics(BaseModel):
     trials: int = 0
     blame_trials: int = 0
     blame_measured: int = 0
-    measured_pairs: int = 0
-    measured_hits: int = 0
-    guessed_pairs: int = 0
-    guessed_hits: int = 0
     false_exonerations: int = 0
     clusters: int = 0
 
@@ -252,20 +278,26 @@ class ArmMetrics(BaseModel):
         """Trials bought on the component this arm ended up blaming."""
         return self.blame_trials / self.blame_measured if self.blame_measured else 0.0
 
-    @property
-    def measured_accuracy(self) -> float:
-        """Accuracy on the blames that had a probe behind them."""
-        return self.measured_hits / self.measured_pairs if self.measured_pairs else 0.0
+
+class BasisRow(BaseModel):
+    """One arm's score over the blames that were settled the same way.
+
+    The causal arm's headline used to average all four of these together, which
+    let a blame the prior chose among equal flippers count as causal. Splitting
+    them is what makes the probe's own number readable.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    arm: str
+    basis: str
+    clusters: int = 0
+    pairs: int = 0
+    hits: int = 0
 
     @property
-    def guessed_accuracy(self) -> float:
-        """Accuracy on the blames the probe never bought a trial on.
-
-        These sit in the causal arm's headline number and are not causal. Splitting
-        them out is the difference between pricing the probe and pricing the free
-        signals it fell back to.
-        """
-        return self.guessed_hits / self.guessed_pairs if self.guessed_pairs else 0.0
+    def accuracy(self) -> float:
+        return self.hits / self.pairs if self.pairs else 0.0
 
 
 class CoverageRow(BaseModel):
@@ -405,6 +437,7 @@ class M1Result(BaseModel):
     clusters: int = 0
     clusters_gated: int = 0
     metrics: list[ArmMetrics] = Field(default_factory=list)
+    blame_basis: list[BasisRow] = Field(default_factory=list)
     confusion: list[ConfusionRow] = Field(default_factory=list)
     rule_out: RuleOutAudit | None = None
     exoneration: ExonerationAudit | None = None
@@ -414,6 +447,16 @@ class M1Result(BaseModel):
 
     def confusion_for(self, arm: str) -> list[ConfusionRow]:
         return [row for row in self.confusion if row.arm == arm]
+
+    def basis_for(self, arm: str) -> list[BasisRow]:
+        return [row for row in self.blame_basis if row.arm == arm]
+
+    def decided_by_probe(self, arm: str) -> BasisRow | None:
+        """The arm's blames that its own probe separated, and nothing else."""
+        for row in self.basis_for(arm):
+            if row.basis == BlameBasis.PROBE.value:
+                return row
+        return None
 
     def metrics_for(self, arm: str) -> ArmMetrics:
         for m in self.metrics:
@@ -582,6 +625,13 @@ class _Tally:
     rule_out: RuleOutAudit
     exoneration: ExonerationAudit
     confusion: dict[tuple[str, str], int] = field(default_factory=dict)
+    basis: dict[str, BasisRow] = field(default_factory=dict)
+
+    def basis_rows(self) -> list[BasisRow]:
+        """Fixed order, and only the bases this arm actually produced."""
+        known = [b.value for b in BASIS_ORDER]
+        ordered = sorted(self.basis, key=lambda b: known.index(b) if b in known else len(known))
+        return [self.basis[b] for b in ordered]
 
 
 async def run_campaign(
@@ -709,6 +759,7 @@ async def run_campaign(
         clusters=clusters_seen,
         clusters_gated=clusters_gated,
         metrics=metrics,
+        blame_basis=[row for arm in cfg.arms for row in tallies[arm].basis_rows()],
         confusion=confusion,
         rule_out=tallies[free_arm].rule_out,
         exoneration=tallies[causal_arm].exoneration,
@@ -766,6 +817,9 @@ async def _run_arm(
     blamed = ranked[0] if ranked else ""
     truth = case.outcome.fault.component_id
     truth_rank = ranked.index(truth) + 1 if truth in ranked else None
+    # Kept so a tie-break can be read as what it is. The prior that broke it is
+    # mostly byte mass, and the damaged component is the one that lost bytes.
+    provenance = {a.component_id: a.evidence.provenance_bytes for a in report.attributions}
 
     trials = {c.intervention.component_id: c.n_trials for c in report.campaigns}
     span_hits: dict[str, bool] = {}
@@ -792,6 +846,9 @@ async def _run_arm(
         universe=len(universe),
         ranked=ranked,
         blamed=blamed,
+        blame_basis=report.blame_basis.value if report.blame_basis is not None else "",
+        blamed_bytes=provenance.get(blamed, 0),
+        truth_bytes=provenance.get(truth, 0),
         truth_rank=truth_rank,
         span_hits=span_hits,
         step_hits=step_hits,
@@ -828,11 +885,12 @@ def _tally(tally: _Tally, result: ArmResult) -> None:
     if result.blame_trials is not None:
         m.blame_trials += result.blame_trials
         m.blame_measured += 1
-        m.measured_pairs += pairs
-        m.measured_hits += pairs if result.component_hit else 0
-    else:
-        m.guessed_pairs += pairs
-        m.guessed_hits += pairs if result.component_hit else 0
+    row = tally.basis.setdefault(
+        result.blame_basis, BasisRow(arm=result.arm, basis=result.blame_basis)
+    )
+    row.clusters += 1
+    row.pairs += pairs
+    row.hits += pairs if result.component_hit else 0
     if result.component_hit:
         m.component_hits += pairs
     if result.truth_rank is None:
@@ -945,6 +1003,32 @@ def _caveats(
                 f"held out of both denominators rather than scored"
             )
         out.append(Caveat(arm="all", label="localization is shared", detail="; ".join(parts)))
+
+    undecided = [r for r in results if r.probe_strategy and r.blame_basis != BlameBasis.PROBE.value]
+    if undecided:
+        arm = undecided[0].arm
+        own = [r for r in results if r.arm == arm]
+        counts = {
+            basis.value: [r for r in undecided if r.blame_basis == basis.value]
+            for basis in BASIS_ORDER[1:]
+        }
+        said = [
+            f"{BASIS_LABEL[basis]} in {len(rows)} ({sum(1 for r in rows if r.component_hit)} right)"
+            for basis, rows in counts.items()
+            if rows
+        ]
+        out.append(
+            Caveat(
+                arm=arm,
+                label="the probe did not decide every blame",
+                detail=(
+                    f"of {len(own)} clusters this arm blamed something in, "
+                    + ", ".join(said)
+                    + "; those blames carry a trial count and were still settled by the free "
+                    "prior, so they belong outside the causal number"
+                ),
+            )
+        )
 
     if isinstance(client, KeywordDiagnoser):
         out.append(
