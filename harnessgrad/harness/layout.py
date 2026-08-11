@@ -1,7 +1,7 @@
 """The on-disk shape of a harness directory, and discovery over it.
 
-This is a public contract. The full version with examples is in LAYOUT.md next
-to this file; the short version:
+This is a public contract. The full version with examples is in
+docs/harness-layout.md; the short version:
 
     harness.toml or harness.json     manifest, at the harness root
     components/<kind>/<name>.<ext>   one component per file, kind from the

@@ -454,10 +454,10 @@ async def _pick_fault(
     component_id: str | None,
     max_candidates: int,
 ) -> tuple[str, Trace, bool] | None:
-    """Returns the ablated component, its trace, and whether the verdict got worse.
+    """Find a component whose ablation the adapter can actually see.
 
     A pinned component is used whether or not it does anything, because the caller
-    asked for that one. Auto-selection keeps looking.
+    asked for that one. Auto-selection keeps looking until the verdict gets worse.
     """
     mass = baseline.mass()
     if component_id is not None:

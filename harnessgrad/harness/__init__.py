@@ -1,7 +1,7 @@
 """The trainable parameter vector: a git tree of typed components.
 
-Start at `open_harness` or `init_harness`. LAYOUT.md in this directory documents
-the on-disk shape, which is a public contract.
+Start at `open_harness` or `init_harness`. docs/harness-layout.md documents the
+on-disk shape, which is a public contract.
 """
 
 from __future__ import annotations
