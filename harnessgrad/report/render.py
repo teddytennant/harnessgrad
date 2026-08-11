@@ -88,9 +88,14 @@ def headline(result: M1Result) -> str:
             if row.basis != BlameBasis.PROBE.value
         ]
         label = _ARM_LABEL.get(arm.arm, arm.arm)
+        # Both units again, and the situation one first. This line carries the
+        # largest number in the report, so it is the one most likely to be lifted
+        # out of it, and a per-pair figure on its own is the thing this report
+        # refuses to hand anybody.
         lines.append(
-            f"{label} is {decided.accuracy:.1%} of the {decided.pairs} pairs its probe decided; "
-            f"the rest went to the free prior, " + ", ".join(rest)
+            f"{label} is {decided.situation_accuracy:.1%} of the {decided.situations} situations "
+            f"its probe decided, {decided.accuracy:.1%} of the {decided.pairs} pairs those recur "
+            f"over; the rest went to the free prior, " + ", ".join(rest)
         )
     return "\n".join(lines)
 
@@ -342,20 +347,27 @@ def basis_table(result: M1Result) -> Table | None:
             "flipped at the identical top rate, which is one measurement and not a ranking, so "
             "the free structural prior chose between them. The third is the clusters where no "
             "intervention reproduced the failure at all and the fourth is the blames no trial "
-            "was ever bought on. Only the first row's accuracy is the probe's."
+            "was ever bought on. Only the first row's accuracy is the probe's, and it is the "
+            "largest number in this report, so it carries both denominators like every other "
+            "score here: per situation counts the decisions, per pair counts how often each one "
+            "came round."
         ),
         caption_justify="left",
     )
     table.add_column("arm", style="bold")
     table.add_column("settled by")
     table.add_column("clusters", justify="right")
+    table.add_column("situations", justify="right")
+    table.add_column("per situation", justify="right")
     table.add_column("pairs", justify="right")
-    table.add_column("component", justify="right")
+    table.add_column("per pair", justify="right")
     for row in result.blame_basis:
         table.add_row(
             _ARM_LABEL.get(row.arm, row.arm),
             BASIS_LABEL.get(row.basis, row.basis),
             str(row.clusters),
+            str(row.situations),
+            _share(row.situation_accuracy, row.situations),
             str(row.pairs),
             _share(row.accuracy, row.pairs),
         )

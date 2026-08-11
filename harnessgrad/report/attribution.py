@@ -322,10 +322,19 @@ class BasisRow(BaseModel):
     clusters: int = 0
     pairs: int = 0
     hits: int = 0
+    # Same two units as ArmMetrics, for the same reason: `pairs` counts how often
+    # a decision came round, `situations` counts the decisions. Filled by
+    # `_score_situations`, which needs every occurrence before it can score one.
+    situations: int = 0
+    situation_hits: int = 0
 
     @property
     def accuracy(self) -> float:
         return self.hits / self.pairs if self.pairs else 0.0
+
+    @property
+    def situation_accuracy(self) -> float:
+        return self.situation_hits / self.situations if self.situations else 0.0
 
 
 class CoverageRow(BaseModel):
@@ -541,13 +550,21 @@ def situation_key(result: ArmResult) -> tuple[str, str]:
     return (result.cluster_id, result.truth_component)
 
 
-def _score_situations(results: Sequence[ArmResult], metrics: Sequence[ArmMetrics]) -> None:
+def _score_situations(
+    results: Sequence[ArmResult],
+    metrics: Sequence[ArmMetrics],
+    basis_rows: Sequence[BasisRow] = (),
+) -> None:
     """Fill in each arm's per-situation score alongside its per-pair one.
 
     Written as a pass over the finished results rather than folded into `_tally`
     because it needs every occurrence of a situation before it can say whether the
     arm was consistent about it, and consistency is the whole evidence for whether
     the repeats are redundant.
+
+    The basis rows get the same treatment, because the probe-decided row carries
+    the largest number the report prints and a per-pair number on its own is the
+    one thing this report is not willing to hand anybody.
     """
     for m in metrics:
         groups: dict[tuple[str, str], list[bool]] = {}
@@ -557,6 +574,14 @@ def _score_situations(results: Sequence[ArmResult], metrics: Sequence[ArmMetrics
         m.situations = len(groups)
         m.situation_hits = sum(1 for hits in groups.values() if all(hits))
         m.situation_mixed = sum(1 for hits in groups.values() if any(hits) and not all(hits))
+
+    for row in basis_rows:
+        by_basis: dict[tuple[str, str], list[bool]] = {}
+        for result in results:
+            if result.arm == row.arm and result.blame_basis == row.basis:
+                by_basis.setdefault(situation_key(result), []).append(result.component_hit)
+        row.situations = len(by_basis)
+        row.situation_hits = sum(1 for hits in by_basis.values() if all(hits))
 
 
 def localize_span(trace: Trace, cluster: FailureCluster) -> str:
@@ -792,7 +817,8 @@ async def run_campaign(
     mutator_rows = coverage.mutator_rows()
     kind_rows = coverage.kind_rows()
     metrics = [tallies[arm].metrics for arm in cfg.arms]
-    _score_situations(results, metrics)
+    basis_rows = [row for arm in cfg.arms for row in tallies[arm].basis_rows()]
+    _score_situations(results, metrics, basis_rows)
     causal_arm = "causal" if "causal" in cfg.arms else cfg.arms[0]
     free_arm = "structural" if "structural" in cfg.arms else cfg.arms[0]
     confusion = [
@@ -827,7 +853,7 @@ async def run_campaign(
         situations=len({situation_key(r) for r in results}),
         clusters_gated=clusters_gated,
         metrics=metrics,
-        blame_basis=[row for arm in cfg.arms for row in tallies[arm].basis_rows()],
+        blame_basis=basis_rows,
         confusion=confusion,
         rule_out=tallies[free_arm].rule_out,
         exoneration=tallies[causal_arm].exoneration,

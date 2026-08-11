@@ -144,14 +144,20 @@ harness. That is the thing to check first if you add a strategy. `DamageProbe.or
 
 84.5% is two numbers averaged, and the report splits them in "What settled each blame":
 
-| settled by | clusters | pairs | component |
-|---|---|---|---|
-| probe decided | 205 | 358 | 93.0% |
-| prior broke a tie among equal flippers | 34 | 34 | 0.0% |
-| nothing flipped | 2 | 2 | 0.0% |
+| settled by | clusters | situations | per situation | pairs | per pair |
+|---|---|---|---|---|---|
+| probe decided | 205 | 21 | 76.2% | 358 | 93.0% |
+| prior broke a tie among equal flippers | 34 | 2 | 0.0% | 34 | 0.0% |
+| nothing flipped | 2 | 1 | 0.0% | 2 | 0.0% |
 
 Only the first row is causal. A blame on the other two rows has a trial count behind it and
 was still settled by the free prior, which is a guess with a trial count attached.
+
+Both denominators again, and here they are 17 points apart. 93.0% is the largest number this
+report produces and it is per pair, so it is the one most likely to be quoted on its own. The
+21 situations the probe decided are the same 24 minus the three the tie-break and the no-flip
+rows took, and the five it got wrong are the two `tool_impl` components. Quote both or quote
+neither, in this row above all.
 
 ### Where the 61 misses are
 

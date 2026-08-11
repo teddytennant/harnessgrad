@@ -46,16 +46,26 @@ def focus_span_id(trace: Trace, kind: SpanKind | None = None) -> str:
 class StructuralAttributor:
     """Ranks components by the bytes they put into the spans that led to a failure.
 
-    The guarantee runs one way only. A component that contributed zero bytes to
-    every span on the causal path was not in the room, so it cannot explain what
-    those spans did. The converse is not true: bytes are eligibility, not guilt,
-    and the biggest block of text is usually the system prompt.
+    The guarantee runs one way only, and it is narrower than one way. A component
+    that contributed zero bytes to every span on the causal path did not write any
+    of what those spans read. The converse is not true: bytes are eligibility, not
+    guilt, and the biggest block of text is usually the system prompt.
 
-    Two caveats that matter in practice. The rule-out is only as good as the
-    renderer, so it holds only where EnvCapabilities.emits_provenance is set. And
-    it says nothing about faults of omission: a deleted component contributes no
+    Three caveats that matter in practice. The rule-out is only as good as the
+    renderer, so it holds only where EnvCapabilities.emits_provenance is set. It
+    says nothing about faults of omission: a deleted component contributes no
     bytes either, which is why `absent` exists and why mass alone is a prior and
     not an answer.
+
+    The third is not hypothetical and it is measured. A component can change what
+    a span does without writing any of that span's prompt bytes, and a tool
+    implementation is the plain case: it runs, its result lands in a later span,
+    and it renders nothing. `report attribution` scores exactly this, and on the
+    mock the zero-bytes rule-out excluded the damaged component in 10 of 241
+    clusters, all 10 of them `tool_impl`. So the direction SPEC section 5 calls
+    exact is exact only over components whose whole effect is the text they
+    contribute. Everywhere else it is an assumption, and `ruled_out` reports it
+    as one.
     """
 
     include_siblings: bool = True
@@ -129,10 +139,14 @@ class StructuralAttributor:
         return sorted(seen - on_path)
 
     def ruled_out(self, slices: Sequence[TraceSlice], universe: Iterable[str]) -> list[str]:
-        """Components the mask proves innocent of causing these spans.
+        """Components that wrote none of the bytes these spans read.
 
-        Innocent of causing, not innocent of everything. A component that was
-        deleted also contributes zero bytes, and that fault is invisible here.
+        Not the same as innocent, and the gap is measurable. A component that was
+        deleted also contributes zero bytes, and so does one whose effect reaches
+        the failure through a later span rather than through the prompt. On the
+        mock that second case puts the damaged component on this list in 10 of 241
+        clusters, every one of them a `tool_impl`. The report counts those as
+        rule-out violations rather than assuming they cannot happen.
         """
         on_path = set(self.mass(slices))
         return sorted(cid for cid in universe if cid not in on_path)

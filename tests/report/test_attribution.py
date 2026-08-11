@@ -431,6 +431,43 @@ def test_the_causal_headline_says_how_much_of_it_the_probe_decided(campaign: M1R
     # is the point of splitting it.
     assert decided.accuracy > causal.component_accuracy
 
+    # Recounted from the raw rows rather than read off the row that claims it.
+    groups: dict[tuple[str, str], list[bool]] = {}
+    for r in campaign.results:
+        if r.arm == "causal" and r.blame_basis == decided.basis:
+            groups.setdefault((r.cluster_id, r.truth_component), []).append(r.component_hit)
+    assert decided.situations == len(groups)
+    assert decided.situation_hits == sum(1 for hits in groups.values() if all(hits))
+    # The strict unit is the lower one here, which is the reason it is printed.
+    assert decided.situation_accuracy < decided.accuracy
+
+
+def test_the_bases_partition_the_arms_situations_as_well_as_its_pairs(
+    campaign: M1Result,
+) -> None:
+    """Every situation is settled exactly one way, so the rows add up in both units.
+
+    Worth pinning because the situation counts are computed in a second pass over
+    the results and nothing in the type system says that pass covered each row
+    once.
+    """
+    for arm in ("structural", "reflective", "causal"):
+        rows = campaign.basis_for(arm)
+        metrics = campaign.metrics_for(arm)
+        assert sum(r.situations for r in rows) == metrics.situations
+        assert sum(r.situation_hits for r in rows) == metrics.situation_hits
+
+        seen: set[tuple[str, str]] = set()
+        for row in rows:
+            keys = {
+                (r.cluster_id, r.truth_component)
+                for r in campaign.results
+                if r.arm == arm and r.blame_basis == row.basis
+            }
+            assert not (keys & seen), f"{arm}/{row.basis} shares a situation with another basis"
+            seen |= keys
+        assert len(seen) == metrics.situations
+
     for free in ("structural", "reflective"):
         assert campaign.decided_by_probe(free) is None
         bases = campaign.basis_for(free)

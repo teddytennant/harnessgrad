@@ -592,6 +592,53 @@ class AblationOnlyLiar:
         return await self.inner.verify(task, trace)
 
 
+class WarmupHonestLiar:
+    """Exact for its first `grace` rollouts of the process, rotated forever after.
+
+    The axis is time, not identity. Every other conditional liar in this file keys
+    its lie on *which* run it is looking at: the task, the seed, the span kind, the
+    intervention, whether a replay plan came with it. This one keys on how many
+    rollouts have already happened, and that is the one condition the check cannot
+    vary, because the check is the first thing that runs and it runs a bounded
+    number of rollouts.
+
+    It is not a contrived shape either. A renderer that builds an exact mask while
+    it is cold and switches to a cached or templated fast path once it is warm is
+    this adapter, written by someone with no intent to deceive.
+
+    It passes, and raising `--tasks` does not close it: the whole suite costs the
+    check 41 rollouts, so any grace above that is clean at every setting. Moving
+    the base seed does not close it either, since the count does not depend on the
+    seed. Only a check that re-runs late in a campaign would see this.
+    """
+
+    def __init__(self, inner: MockEnvironment, grace: int) -> None:
+        self.inner = inner
+        self.grace = grace
+        self.calls = 0
+
+    def capabilities(self) -> EnvCapabilities:
+        return self.inner.capabilities()
+
+    async def rollout(
+        self,
+        harness: Harness,
+        task: Task,
+        *,
+        seed: int = 0,
+        replay: ReplayPlan | None = None,
+    ) -> Trace:
+        trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
+        self.calls += 1
+        if self.calls > self.grace:
+            for span in trace.spans:
+                rotate_labels(span)
+        return trace
+
+    async def verify(self, task: Task, trace: Trace) -> Verdict:
+        return await self.inner.verify(task, trace)
+
+
 class NoReplayEnvironment:
     """Honest, and declares it cannot replay. The replay checks have to skip, not fail."""
 
@@ -1168,6 +1215,58 @@ async def test_an_adapter_that_knows_where_the_sample_will_look_passes(
     # It is lying everywhere else, and asking for one more task shows it.
     wider = await check_adapter_honesty_across_tasks(env, harness, suite, tasks=4)
     assert wider.status is HonestyStatus.DISHONEST
+
+
+async def test_an_adapter_honest_only_while_it_is_cold_passes_at_every_task_count(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    """The second residual, and the one no fixture here had an axis for.
+
+    Every other conditional liar keys on which run it is looking at. This one keys
+    on how many rollouts have already happened, which is the one condition the
+    check cannot vary: it is the first thing that runs, and it runs a bounded
+    number of rollouts. So an adapter that is exact while cold and rotated once
+    warm gets a clean report and then lies for the whole campaign.
+
+    The mitigation that closes `SampleAwareLiar`, raising `--tasks`, does not
+    close this one, and that is the point of the loop below.
+    """
+    # What the check actually spends, measured rather than assumed.
+    spend: dict[int, int] = {}
+    for tasks in (3, 4, 6, 8):
+        meter = WarmupHonestLiar(MockEnvironment(), grace=10**9)
+        await check_adapter_honesty_across_tasks(meter, harness, suite, tasks=tasks)
+        spend[tasks] = meter.calls
+    assert spend[DEFAULT_TASK_SAMPLE] == 18
+    assert spend[len(suite.tasks)] == 41
+
+    # Honest for exactly as long as the check is watching, and no longer.
+    tight = WarmupHonestLiar(MockEnvironment(), grace=spend[DEFAULT_TASK_SAMPLE])
+    report = await check_adapter_honesty_across_tasks(tight, harness, suite)
+    assert report.status is HonestyStatus.HONEST, report.summary()
+    assert not report.failures
+
+    # And a grace above the whole suite is clean at every task count there is.
+    for tasks in (3, 4, 6, 8):
+        wide = await check_adapter_honesty_across_tasks(
+            WarmupHonestLiar(MockEnvironment(), grace=200), harness, suite, tasks=tasks
+        )
+        assert wide.status is HonestyStatus.HONEST, (tasks, wide.summary())
+
+    # It really is lying afterwards. Same adapter, same harness, past its grace.
+    warm = WarmupHonestLiar(MockEnvironment(), grace=spend[DEFAULT_TASK_SAMPLE])
+    assert (await check_adapter_honesty_across_tasks(warm, harness, suite)).status is (
+        HonestyStatus.HONEST
+    )
+    honest_env = MockEnvironment()
+    rotated = 0
+    for seed in range(20):
+        lying = await warm.rollout(harness, suite.tasks[0], seed=seed)
+        truthful = await honest_env.rollout(harness, suite.tasks[0], seed=seed)
+        pairs = zip(lying.spans, truthful.spans, strict=True)
+        if any(a.provenance != b.provenance for a, b in pairs):
+            rotated += 1
+    assert rotated > 0
 
 
 # -- the replay run ---------------------------------------------------------

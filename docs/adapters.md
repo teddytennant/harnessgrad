@@ -163,6 +163,19 @@ moves the sample, which is a mitigation a person can apply and a default cannot:
 whose result changes run to run is not one anybody can put in CI. `SeedSelectiveLiar` is the
 narrow version of the same thing, honest at one seed, and that one fails.
 
+**The check runs once, at the start, and it is cheap.** Sampling varies *which* run the
+check looks at. It does not vary *when*. The check is the first thing that runs and it
+spends 18 rollouts at `--tasks 3` and 41 across the whole eight-task mock suite, while the
+campaign after it spends thousands. So an adapter whose mask is exact while it is cold and
+rotated once it is warm gets a clean report and then lies for the entire run. Fixture:
+`WarmupHonestLiar`, and it passes at every task count, because raising `--tasks` buys tens of
+rollouts and the grace only has to be larger than that. Moving the base seed does not help
+either, since a call count does not depend on the seed. This is not a contrived shape: a
+renderer that builds an exact mask cold and switches to a cached or templated fast path once
+warm is this adapter, written by someone with no intent to deceive. Closing it needs the
+check to run again partway through a campaign, which nothing here does today. If you have a
+warm path, exercise it before you run `init`.
+
 **A kind the sample never reaches is a kind nobody checked.** `SpanKindSelectiveLiar` is
 exact on model calls and rotated on tool calls. It fails on the mock suite because the
 sample reaches tool spans. On a suite where it does not, it comes back honest, and that is

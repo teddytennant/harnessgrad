@@ -6,8 +6,10 @@ harnessgrad measures which of those components caused a failure instead of askin
 to guess.
 
 This tree is M1 and nothing else. M1 is the attribution engine plus the fault injection
-that gives it ground truth to score against. There is no editor, no acceptance gate, no
-regression predictor, and no search loop. SPEC.md has the whole design if you want to know
+that gives it ground truth to score against. Nothing here decides whether an edit is good:
+there is no editor, no two-sided acceptance gate, no regression predictor, and no search
+loop. The `harnessgrad gate --audit` command below is not that gate despite the name. It
+checks the filesystem, not a candidate. SPEC.md has the whole design if you want to know
 where it goes next.
 
 ## Install
@@ -24,7 +26,9 @@ uv sync --extra embed
 
 ## Run
 
-The M1 report. Offline, no API key, about ten seconds:
+The M1 report. Offline, no API key, well under a minute. On the machine these numbers were
+measured on it reported 14 to 16 seconds of campaign, and `time` put the whole command at 18
+to 25 seconds depending on whether the imports were warm:
 
 ```
 uv run harnessgrad report attribution
@@ -65,9 +69,12 @@ directly under the situation line for that reason.
 
 The probe did not decide all of the third row. In 34 of the 241 clusters two candidates
 flipped at the identical top rate, so the free prior chose between them, and in 2 more
-nothing flipped at all. Those 36 pairs are wrong 36 times. Over the 358 pairs the probe
-separated on its own the causal arm is 93.0%, and the 84.5% averages the two. The report
-prints that split as its first line and again in the "What settled each blame" table.
+nothing flipped at all. Those 36 pairs are wrong 36 times. Over the blames the probe
+separated on its own the causal arm is 76.2% of 21 situations and 93.0% of the 358 pairs
+those recur over, and the 84.5% averages that with the tie-breaks. 93.0% is the largest
+number here and it is per pair, so it gets the same treatment as every other score in this
+file: both units or neither. The report prints the split in its headline and again in the
+"What settled each blame" table.
 
 The causal arm's 61 pair-level misses are not spread around. They are 8 of the 24
 situations, on four components, in two failure modes. It scores seven of the ten component
@@ -111,6 +118,12 @@ uv run harnessgrad faultgen --seeds 4 --episodes ./episodes   # run an injection
 uv run harnessgrad attribute ./episodes/<one>.json            # rank suspects for one recorded fault
 uv run harnessgrad gate --audit                               # check the test split is unreadable
 ```
+
+`gate --audit` is the odd one out. It reads mode bits, ownership and mount options rather
+than running anything, so on a fresh clone with no ledger yet it prints
+`FAIL private_root_exists`, says `isolated: no`, and exits 1. That is the correct answer to
+the question it asks, not a broken command: nothing has created a private root to protect.
+It turns green once a private ledger root exists on its own mount.
 
 `faultgen` writes nothing without `--episodes`; with it you get one bundle per live fault,
 named after the mutator and the component, and `attribute` reads one of those. The 4 seeds

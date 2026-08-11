@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from harnessgrad.report import (
     M1Result,
     abbreviations,
@@ -239,9 +241,61 @@ def test_the_headline_quotes_a_probing_arm_on_what_its_probe_decided(
     decided = campaign.decided_by_probe("causal")
     causal = campaign.metrics_for("causal")
     assert decided is not None
-    assert f"{decided.accuracy:.1%} of the {decided.pairs} pairs its probe decided" in text
+    assert (
+        f"{decided.situation_accuracy:.1%} of the {decided.situations} situations "
+        f"its probe decided" in text
+    )
+    assert f"{decided.accuracy:.1%} of the {decided.pairs} pairs those recur over" in text
     assert f"full causal probe {causal.component_accuracy:.1%} of {causal.n_pairs}" in text
     assert f"structural only {campaign.metrics_for('structural').component_accuracy:.1%}" in text
+
+
+def test_no_percentage_in_the_headline_is_printed_without_its_denominator(
+    campaign: M1Result,
+) -> None:
+    """The whole point of the headline, asserted against the text rather than trusted.
+
+    Every score this report prints is per situation or per pair, and the two are
+    17 points apart on the probe-decided row. So the rule is that a percentage
+    never appears without the count it is over, which is what stops any one number
+    being lifted out of the report and quoted on its own.
+    """
+    text = headline(campaign)
+    percentages = re.findall(r"\d+\.\d%(?: of (?:the )?\d+)?", text)
+    assert percentages
+    for quoted in percentages:
+        assert " of " in quoted, f"{quoted!r} has no denominator in: {text}"
+
+    # And the largest number in the report is on the same line as its strict twin.
+    decided = campaign.decided_by_probe("causal")
+    assert decided is not None
+    assert decided.situations < decided.pairs
+    line = next(ln for ln in text.splitlines() if f"of the {decided.pairs} pairs" in ln)
+    assert f"of the {decided.situations} situations" in line
+    assert decided.situation_accuracy < decided.accuracy
+
+
+def test_the_basis_table_carries_both_denominators(campaign: M1Result) -> None:
+    """The probe-decided row is the causal number, so it gets the same two units.
+
+    It used to be pairs only, which made the largest percentage in the report the
+    only one a reader could quote without an independent-decision count beside it.
+    """
+    table = basis_table(campaign)
+    assert table is not None
+    headers = [str(col.header) for col in table.columns]
+    assert headers.index("situations") < headers.index("pairs")
+    assert headers.index("per situation") < headers.index("per pair")
+
+    rows = campaign.basis_for("causal")
+    # The bases partition the arm's situations, same as they partition its pairs.
+    causal = campaign.metrics_for("causal")
+    assert sum(r.situations for r in rows) == causal.situations
+    assert sum(r.situation_hits for r in rows) == causal.situation_hits
+
+    text = to_text(campaign, width=150)
+    for row in rows:
+        assert f"{row.situation_accuracy:.1%} of {row.situations}" in text
 
 
 def test_the_headline_leads_with_the_stricter_denominator(campaign: M1Result) -> None:
