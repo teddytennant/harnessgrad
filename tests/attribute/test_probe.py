@@ -6,11 +6,16 @@ import pytest
 
 from harnessgrad.attribute.probe import (
     BaselineStore,
+    CheckOutcome,
     CounterfactualProber,
+    SpanOutcome,
+    TaskOutcome,
     expected_replay_cost,
+    reference_harness,
     required_baseline_pass,
 )
 from harnessgrad.attribute.stats import StopReason
+from harnessgrad.attribute.structural import SATISFIED_METRIC
 from harnessgrad.env.mock import (
     MockEnvironment,
     MockHarness,
@@ -280,3 +285,185 @@ async def test_baselines_are_computed_once_and_primed_for_free(
 
     store.prime(first.trace, first.verdict)
     assert store.rollouts_spent == 1.0
+
+
+# --------------------------------------------------------------------------
+# Objectives: what a flip is allowed to mean
+# --------------------------------------------------------------------------
+
+
+async def test_the_reference_harness_puts_every_component_back(
+    clean: MockHarness, faulted: MockHarness
+) -> None:
+    """It is the previous version of the harness, not a hint about the damage:
+    restoring an untouched component changes nothing."""
+    reference = reference_harness(faulted)
+    already_clean = reference_harness(clean)
+    assert isinstance(reference, MockHarness)
+    assert isinstance(already_clean, MockHarness)
+    assert reference.texts == clean.texts
+    assert already_clean.texts == clean.texts
+
+
+async def test_ablating_on_the_reference_is_eligible_where_repairing_is_not(
+    scenario: Scenario, clean: MockHarness
+) -> None:
+    """The objection restore was defended with, answered. Ablation cannot flip a
+    task that already fails, so the baseline has to be the harness where it passes."""
+    on_damaged = CounterfactualProber(scenario.env, scenario.harness, scenario.suite)
+    stuck = await on_damaged.probe(Intervention(component_id=FAULT, kind="ablate"), FAULT_TASKS)
+    assert stuck.n_trials == 0
+    assert stuck.skipped_ineligible == len(FAULT_TASKS)
+
+    on_reference = CounterfactualProber(scenario.env, clean, scenario.suite)
+    live = await on_reference.probe(Intervention(component_id=FAULT, kind="ablate"), FAULT_TASKS)
+    assert live.n_trials == len(FAULT_TASKS)
+    assert live.flip_rate == 1.0
+
+
+async def test_a_check_objective_scores_one_named_check_not_the_task(
+    env: MockEnvironment, clean: MockHarness, suite: TaskSuite
+) -> None:
+    """Ablating the escalation rules fails airline-007 outright, but it does not
+    touch the check airline-007 was clustered on, so the task objective calls it
+    a flip and the check objective does not."""
+    prober = CounterfactualProber(env, clean, suite)
+    intervention = Intervention(component_id="system_rules:escalation", kind="ablate")
+
+    task_level = await prober.probe(intervention, ["airline-007"], objective=TaskOutcome())
+    check_level = await prober.probe(
+        intervention, ["airline-007"], objective=CheckOutcome("step1:cite_policy")
+    )
+
+    assert task_level.objective == "task_outcome"
+    assert task_level.flip_rate == 1.0
+    assert check_level.objective == "check:step1:cite_policy"
+    assert check_level.flip_rate == 0.0
+
+
+async def test_a_span_objective_scores_the_span_the_failure_was_localized_to(
+    env: MockEnvironment, clean: MockHarness, suite: TaskSuite
+) -> None:
+    prober = CounterfactualProber(env, clean, suite)
+    campaign = await prober.probe(
+        Intervention(component_id="tool_description:lookup_reservation", kind="ablate"),
+        ["airline-001"],
+        objective=SpanOutcome({"airline-001": "airline-001:s1:model"}),
+    )
+
+    assert campaign.objective == "span_outcome"
+    assert campaign.flip_rate == 1.0
+    assert campaign.results[0].baseline_passed is True
+    assert campaign.results[0].probe_passed is False
+
+
+async def test_a_span_the_run_never_reached_counts_as_unsatisfied(
+    env: MockEnvironment, clean: MockHarness, suite: TaskSuite
+) -> None:
+    """The step did not run, so it did not succeed. Treating a missing span as
+    satisfied would let an intervention that truncates the whole trajectory read
+    as harmless."""
+    task = suite.get("airline-001")
+    trace = await env.rollout(clean, task, seed=0)
+    verdict = await env.verify(task, trace)
+
+    assert SpanOutcome({"airline-001": "airline-001:s1:model"}).satisfied(trace, verdict) is True
+    assert SpanOutcome({"airline-001": "airline-001:s9:model"}).satisfied(trace, verdict) is False
+
+
+async def test_a_span_objective_ignores_damage_that_lands_on_another_span(
+    env: MockEnvironment, clean: MockHarness, suite: TaskSuite
+) -> None:
+    goal = SpanOutcome({"airline-002": "airline-002:s2:tool"})
+    prober = CounterfactualProber(env, clean, suite)
+
+    elsewhere = await prober.probe(
+        Intervention(component_id="system_rules:core", kind="ablate"),
+        ["airline-002"],
+        objective=goal,
+    )
+    here = await prober.probe(
+        Intervention(component_id="tool_schema:change_flight", kind="ablate"),
+        ["airline-002"],
+        objective=goal,
+    )
+
+    assert elsewhere.flip_rate == 0.0
+    assert here.flip_rate == 1.0
+
+
+async def test_a_task_with_no_span_in_the_map_falls_back_to_the_verdict(
+    env: MockEnvironment, clean: MockHarness, suite: TaskSuite
+) -> None:
+    prober = CounterfactualProber(env, clean, suite)
+    campaign = await prober.probe(
+        Intervention(component_id="system_rules:escalation", kind="ablate"),
+        ["airline-007"],
+        objective=SpanOutcome({"airline-004": "airline-004:s0:model"}),
+    )
+
+    assert campaign.flip_rate == 1.0
+
+
+async def test_against_repoints_the_budget_and_drops_the_baselines(
+    scenario: Scenario, clean: MockHarness
+) -> None:
+    budget = ProbeBudget(max_probes=2, max_rollout_equivalents=8.0)
+    original = CounterfactualProber(
+        scenario.env, scenario.harness, scenario.suite, budget=budget, objective=TaskOutcome()
+    )
+    for trace in scenario.traces:
+        original.baselines.prime(trace, scenario.verdicts[trace.trace_id])
+
+    moved = original.against(clean, objective=CheckOutcome("step1:select:lookup_reservation"))
+
+    assert moved.harness is clean
+    assert moved.budget is budget
+    assert moved.baselines is not original.baselines
+    assert moved.baselines._cache == {}
+    assert moved.objective.name == "check:step1:select:lookup_reservation"
+    assert original.objective.name == "task_outcome"
+
+
+async def test_a_campaign_records_which_objective_scored_it(scenario: Scenario) -> None:
+    prober = CounterfactualProber(scenario.env, scenario.harness, scenario.suite)
+    campaign = await prober.probe(Intervention(component_id=FAULT, kind="restore"), FAULT_TASKS)
+    assert campaign.objective == "task_outcome"
+
+
+async def test_a_single_flip_is_measured_but_not_called_causal(scenario: Scenario) -> None:
+    """The trial floor, seen through the prober. One task in scope is one trial."""
+    prober = CounterfactualProber(scenario.env, scenario.harness, scenario.suite)
+    campaign = await prober.probe(
+        Intervention(component_id=FAULT, kind="restore"), [FAULT_TASKS[0]]
+    )
+
+    assert campaign.n_trials == 1
+    assert campaign.flip_rate == 1.0
+    assert campaign.ci_low > 0.0
+    assert campaign.decision is StopReason.EXHAUSTED
+    assert not campaign.significant
+
+
+async def test_a_span_with_no_opinion_about_itself_falls_back_to_the_verdict(
+    env: MockEnvironment, clean: MockHarness, suite: TaskSuite
+) -> None:
+    """The mock's middleware span reports whether it redacted, not whether it was
+    satisfied. Reading a missing metric as satisfied clears every candidate on
+    that span at once, which is a false exoneration of whoever really broke it."""
+    task = suite.get("airline-001")
+    trace = await env.rollout(clean, task, seed=0)
+    verdict = await env.verify(task, trace)
+    goal = SpanOutcome({"airline-001": "airline-001:middleware"})
+
+    assert SATISFIED_METRIC not in trace.span("airline-001:middleware").metrics
+    assert goal.satisfied(trace, verdict) is True
+
+    prober = CounterfactualProber(env, clean, suite)
+    campaign = await prober.probe(
+        Intervention(component_id="middleware:redact_pii", kind="ablate"),
+        ["airline-001"],
+        objective=goal,
+    )
+    assert campaign.flip_rate == 1.0
+    assert campaign.decision is not StopReason.CLEARED

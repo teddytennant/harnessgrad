@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
+from harnessgrad.trace.render import UNATTRIBUTED_ID
 from harnessgrad.trace.slicing import slice_to_span
 from harnessgrad.types import (
     Attribution,
@@ -103,9 +104,18 @@ class StructuralAttributor:
         return sliced.model_copy(update={"mass": mass})
 
     def mass(self, slices: Sequence[TraceSlice]) -> dict[str, int]:
+        """Bytes per component on the causal path, framing excluded.
+
+        The renderer's own scaffolding is real bytes and it belongs in the trace,
+        but it is not a component: nothing owns it, no probe can intervene on it,
+        and a harness asked to ablate it raises. Dropping it here rather than at
+        each caller is what keeps it out of every ranking downstream.
+        """
         total: dict[str, int] = {}
         for sl in slices:
             for cid, n in sl.mass.items():
+                if cid == UNATTRIBUTED_ID:
+                    continue
                 total[cid] = total.get(cid, 0) + n
         return total
 
@@ -115,6 +125,7 @@ class StructuralAttributor:
         seen: set[str] = set()
         for sl in slices:
             seen.update(sl.components)
+        seen.discard(UNATTRIBUTED_ID)
         return sorted(seen - on_path)
 
     def ruled_out(self, slices: Sequence[TraceSlice], universe: Iterable[str]) -> list[str]:

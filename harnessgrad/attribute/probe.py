@@ -1,12 +1,23 @@
-"""The decisive signal: change one component, run it again, count the flips."""
+"""The decisive signal: change one component, run it again, count the flips.
+
+Three things are separable here and keeping them apart is what stops a probe
+being the inverse of whatever put the fault in. Which harness the intervention is
+applied to, what the intervention does, and what counts as a flip. Damaging a
+candidate on a reference harness and scoring the span the cluster failed at is a
+different measurement from repairing a candidate in place and scoring pass/fail,
+and only the first can come out wrong.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from harnessgrad.attribute.stats import StoppingRule, StopReason
+from harnessgrad.attribute.structural import SATISFIED_METRIC
 from harnessgrad.types import (
     ComponentKind,
     Environment,
@@ -26,9 +37,14 @@ from harnessgrad.types import (
 __all__ = [
     "BaselineOutcome",
     "BaselineStore",
+    "CheckOutcome",
     "CounterfactualProber",
     "ProbeCampaign",
+    "ProbeObjective",
+    "SpanOutcome",
+    "TaskOutcome",
     "expected_replay_cost",
+    "reference_harness",
     "required_baseline_pass",
 ]
 
@@ -45,13 +61,113 @@ _KIND_COST: dict[ComponentKind, float] = {
 
 
 def required_baseline_pass(kind: InterventionKind) -> bool:
-    """Which baseline outcome a probe of this kind can actually move.
+    """Which baseline state a probe of this kind can actually move.
 
-    Ablating a component of a task that already fails measures nothing, and
-    restoring one on a task that already passes measures nothing either. Probes
-    are the expensive currency, so the ineligible pairs are never bought.
+    Damage can only take a satisfied outcome away and repair can only give an
+    unsatisfied one back, so half the (kind, baseline) pairs carry no
+    information. Probes are the expensive currency, so those pairs are never
+    bought. What counts as satisfied is the objective's business, not this
+    function's: against `CheckOutcome` the eligible baseline is a task where that
+    one check currently passes, not a task that passes outright.
     """
     return kind in ("ablate", "substitute")
+
+
+def reference_harness(harness: Harness) -> Harness:
+    """The harness with every component back at whatever `restore` returns it to.
+
+    On a git tree that is the base ref, which is the previous accepted candidate
+    and a thing a training loop always has. It is not the answer to "which
+    component is damaged": restoring a component nobody touched is a no-op, so
+    applying it everywhere needs no knowledge of where the damage is.
+
+    Component by component, because `restore` is the only reset the Harness
+    protocol has. On a git-backed tree that is one commit per component, so this
+    is worth hoisting out of a loop over clusters.
+    """
+    out = harness
+    for cid in sorted(harness.components()):
+        out = out.with_intervention(Intervention(component_id=cid, kind="restore"))
+    return out
+
+
+@runtime_checkable
+class ProbeObjective(Protocol):
+    """What a probe is measuring. A flip is a change in `satisfied`."""
+
+    @property
+    def name(self) -> str: ...
+
+    def satisfied(self, trace: Trace, verdict: Verdict) -> bool: ...
+
+
+@dataclass(frozen=True)
+class TaskOutcome:
+    """The whole task passed, or it did not."""
+
+    @property
+    def name(self) -> str:
+        return "task_outcome"
+
+    def satisfied(self, trace: Trace, verdict: Verdict) -> bool:
+        return verdict.passed
+
+
+@dataclass(frozen=True)
+class CheckOutcome:
+    """One named check.
+
+    Pass/fail is too coarse to probe a cluster with: on a suite where most
+    components are load-bearing somewhere, damaging almost anything fails almost
+    any task, so the answer degenerates to "the biggest component". A check the
+    task never emits counts as satisfied, because there is nothing there to fail.
+
+    Use this where the verifier reports every check independently. Where it
+    suppresses a check once an upstream one failed, prefer `SpanOutcome`: a
+    suppressed check reads as passing under an intervention that in fact
+    destroyed the whole step.
+    """
+
+    check: str
+
+    @property
+    def name(self) -> str:
+        return f"check:{self.check}"
+
+    def satisfied(self, trace: Trace, verdict: Verdict) -> bool:
+        return not any(c.name == self.check and not c.passed for c in verdict.checks)
+
+
+@dataclass(frozen=True)
+class SpanOutcome:
+    """The span the cluster's failure was localized to, satisfied or not.
+
+    One span per task, because the span id that carries a failure is task
+    specific. A span the run never reached counts as unsatisfied: the step did
+    not happen, so it certainly did not succeed.
+
+    Two cases fall back to the whole verdict rather than scoring nothing: a task
+    with no entry, and a span that reports no opinion about itself. The second
+    one matters. Absence of the metric means the environment did not say, and
+    reading that as "fine" clears every candidate on that span at once, which
+    writes a false negative into the ledger.
+    """
+
+    spans: Mapping[str, str]
+
+    @property
+    def name(self) -> str:
+        return "span_outcome"
+
+    def satisfied(self, trace: Trace, verdict: Verdict) -> bool:
+        span_id = self.spans.get(trace.task_id)
+        if span_id is None:
+            return verdict.passed
+        for span in trace.spans:
+            if span.span_id == span_id:
+                value = span.metrics.get(SATISFIED_METRIC)
+                return verdict.passed if value is None else value > 0.0
+        return False
 
 
 def expected_replay_cost(intervention: Intervention, kind: ComponentKind | None) -> float:
@@ -112,6 +228,7 @@ class ProbeCampaign(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     intervention: Intervention
+    objective: str = "task_outcome"
     results: list[ProbeResult] = Field(default_factory=list)
     flip_rate: float = 0.0
     ci_low: float = 0.0
@@ -132,6 +249,11 @@ class ProbeCampaign(BaseModel):
 class CounterfactualProber:
     """Runs interventions against the environment and reports flip rates with intervals.
 
+    The harness it holds is the world the intervention is applied to, and the
+    objective is what a flip means. Neither is fixed: `against` points the same
+    budget at a different harness, which is how a probe can damage a reference
+    rather than repair the harness under test.
+
     Seeds are only bought where seeds carry information. On an environment that
     declares itself deterministic, a second seed of the same task is the same
     measurement twice, and counting it as two trials would shrink the interval
@@ -147,6 +269,7 @@ class CounterfactualProber:
         budget: ProbeBudget | None = None,
         rule: StoppingRule | None = None,
         baselines: BaselineStore | None = None,
+        objective: ProbeObjective | None = None,
         use_replay: bool = False,
         respect_determinism: bool = True,
     ) -> None:
@@ -155,8 +278,12 @@ class CounterfactualProber:
         self.suite = suite
         self.budget = budget or ProbeBudget()
         self.baselines = baselines or BaselineStore(env, harness)
+        self.objective: ProbeObjective = objective or TaskOutcome()
         self.rollouts_spent = 0.0
         self.skipped: list[Intervention] = []
+        self._rule_override = rule
+        self._use_replay = use_replay
+        self._respect_determinism = respect_determinism
 
         caps = env.capabilities()
         # Declared, then honoured. Asking for replay on an environment that cannot
@@ -174,8 +301,32 @@ class CounterfactualProber:
             alpha=self.budget.alpha, max_looks=max(1, len(self.seeds) - self.min_rounds + 1)
         )
 
+    def against(
+        self, harness: Harness, *, objective: ProbeObjective | None = None
+    ) -> CounterfactualProber:
+        """The same budget and stopping rule pointed at a different harness.
+
+        Baselines do not come along: they were measured against the harness they
+        were measured against, and reusing them here is how a probe ends up
+        comparing two different worlds.
+        """
+        return CounterfactualProber(
+            self.env,
+            harness,
+            self.suite,
+            budget=self.budget,
+            rule=self._rule_override,
+            objective=objective or self.objective,
+            use_replay=self._use_replay,
+            respect_determinism=self._respect_determinism,
+        )
+
     async def probe_many(
-        self, interventions: Sequence[Intervention], task_ids: Sequence[str]
+        self,
+        interventions: Sequence[Intervention],
+        task_ids: Sequence[str],
+        *,
+        objective: ProbeObjective | None = None,
     ) -> list[ProbeCampaign]:
         """Cheapest divergence first, so a spent budget still bought several answers."""
         ordered = sorted(
@@ -192,15 +343,22 @@ class CounterfactualProber:
             if self.rollouts_spent + estimate > self.budget.max_rollout_equivalents:
                 self.skipped.append(intervention)
                 continue
-            campaigns.append(await self.probe(intervention, task_ids))
+            campaigns.append(await self.probe(intervention, task_ids, objective=objective))
         self.skipped.extend(ordered[self.budget.max_probes :])
         return campaigns
 
-    async def probe(self, intervention: Intervention, task_ids: Sequence[str]) -> ProbeCampaign:
+    async def probe(
+        self,
+        intervention: Intervention,
+        task_ids: Sequence[str],
+        *,
+        objective: ProbeObjective | None = None,
+    ) -> ProbeCampaign:
         if intervention.kind == "perturb" and not self.supports_injection:
             raise ValueError(
                 "environment does not support span injection, so perturb is not a probe"
             )
+        goal = objective or self.objective
         wanted = required_baseline_pass(intervention.kind)
         results: list[ProbeResult] = []
         flipped_tasks: list[str] = []
@@ -216,10 +374,10 @@ class CounterfactualProber:
             for task_id in task_ids:
                 task = self.suite.get(task_id)
                 baseline = await self.baselines.get(task, seed)
-                if baseline.passed is not wanted:
+                if goal.satisfied(baseline.trace, baseline.verdict) is not wanted:
                     ineligible += 1
                     continue
-                result = await self._run_one(intervention, task, seed, baseline)
+                result = await self._run_one(intervention, task, seed, baseline, goal)
                 results.append(result)
                 cost += result.cost_rollouts
                 trials += 1
@@ -237,6 +395,7 @@ class CounterfactualProber:
         self.rollouts_spent += cost
         return ProbeCampaign(
             intervention=intervention,
+            objective=goal.name,
             results=results,
             flip_rate=successes / trials if trials else 0.0,
             ci_low=low,
@@ -253,7 +412,12 @@ class CounterfactualProber:
     # -- internals ---------------------------------------------------------
 
     async def _run_one(
-        self, intervention: Intervention, task: Task, seed: int, baseline: BaselineOutcome
+        self,
+        intervention: Intervention,
+        task: Task,
+        seed: int,
+        baseline: BaselineOutcome,
+        goal: ProbeObjective,
     ) -> ProbeResult:
         harness = self.harness.with_intervention(intervention)
         plan = self._replay_plan(intervention, baseline.trace)
@@ -265,12 +429,14 @@ class CounterfactualProber:
         fraction = replayed / replayable if replayable else 0.0
         divergence = trace.metrics.get("divergence_t", -1.0)
 
+        # `passed` here is the objective's outcome, which is the task verdict only
+        # when the objective is TaskOutcome. ProbeCampaign.objective records which.
         return ProbeResult(
             intervention=intervention,
             task_id=task.id,
             seed=seed,
-            baseline_passed=baseline.passed,
-            probe_passed=verdict.passed,
+            baseline_passed=goal.satisfied(baseline.trace, baseline.verdict),
+            probe_passed=goal.satisfied(trace, verdict),
             baseline_reward=baseline.verdict.reward,
             probe_reward=verdict.reward,
             baseline_trace_id=baseline.trace.trace_id,

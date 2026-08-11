@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from harnessgrad.attribute.structural import StructuralAttributor, focus_span_id
-from harnessgrad.types import AttributionMethod
-from tests.attribute.conftest import FAULT, FAULT_TASKS, Scenario
+from harnessgrad.trace.render import UNATTRIBUTED_ID
+from harnessgrad.types import AttributionMethod, Intervention
+from tests.attribute.conftest import FAULT, FAULT_TASKS, Scenario, with_framing
 
 
 def test_focus_lands_on_the_first_unsatisfied_span(scenario: Scenario) -> None:
@@ -103,3 +106,39 @@ def test_absent_only_looks_at_kinds_that_were_in_the_room(scenario: Scenario) ->
 
 def test_ranking_an_empty_slice_set_is_empty(scenario: Scenario) -> None:
     assert StructuralAttributor().rank(scenario.cluster.id, []) == []
+
+
+def test_render_framing_is_dropped_before_anything_is_ranked(scenario: Scenario) -> None:
+    """Framing bytes belong to nobody. They are real bytes and they are not a
+    candidate: no probe can intervene on them, and a harness asked to ablate them
+    raises. Filtering at the source keeps them out of every ranking downstream."""
+    attributor = StructuralAttributor()
+    trace = with_framing(scenario.traces[0], 4000)
+    sl = attributor.slice_for(trace, f"{FAULT_TASKS[0]}:s1:model")
+
+    assert sl.mass[UNATTRIBUTED_ID] == 4000
+    assert UNATTRIBUTED_ID not in attributor.mass([sl])
+    assert UNATTRIBUTED_ID not in {a.component_id for a in attributor.rank("c", [sl])}
+    assert UNATTRIBUTED_ID not in attributor.sibling_components([sl])
+
+
+def test_framing_bytes_do_not_win_the_ranking_by_being_the_biggest(
+    scenario: Scenario,
+) -> None:
+    """The failure that would follow. Framing is usually the largest single block,
+    so an unfiltered rank hands it back as the top candidate and the prober then
+    asks a harness to ablate a component that does not exist."""
+    attributor = StructuralAttributor()
+    trace = with_framing(scenario.traces[0], 4000)
+    sl = attributor.slice_for(trace, f"{FAULT_TASKS[0]}:s1:model")
+
+    top = attributor.rank(scenario.cluster.id, [sl])[0]
+    assert top.component_id != UNATTRIBUTED_ID
+    assert top.evidence.provenance_bytes < 4000
+    assert scenario.harness.with_intervention(
+        Intervention(component_id=top.component_id, kind="ablate")
+    )
+    with pytest.raises(KeyError):
+        scenario.harness.with_intervention(
+            Intervention(component_id=UNATTRIBUTED_ID, kind="ablate")
+        )

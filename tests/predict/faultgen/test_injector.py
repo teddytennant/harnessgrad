@@ -108,14 +108,12 @@ async def test_plan_is_deterministic_and_only_lists_applicable_mutators() -> Non
 async def test_declining_mutators_are_reported_not_recorded() -> None:
     harness = default_harness()
     injector = _injector()
-    report = await injector.sweep(harness, components=["tool_schema:lookup_reservation"])
+    report = await injector.sweep(harness, components=[DESCRIPTION])
 
-    # The mock's schema is a signature line, not JSON, so both schema mutators decline.
-    assert report.faults == []
-    assert {name.split("@")[0] for name, _ in report.skipped} == {
-        "drop_required_schema_field",
-        "loosen_type_constraint",
-    }
+    # A one line tool description carries no worked example, so that mutator has
+    # nothing to remove and says so instead of inventing damage.
+    assert {name.split("@")[0] for name, _ in report.skipped} == {"remove_example_block"}
+    assert {f.fault_id.split("@")[0] for f in report.faults} == {"truncate_description"}
     assert all(reason for _, reason in report.skipped)
 
 
@@ -186,8 +184,11 @@ async def test_a_full_campaign_stays_inside_the_ground_truth() -> None:
 
 
 async def test_a_harmless_edit_is_recorded_as_a_negative() -> None:
+    # Nothing in the suite depends on the order of the escalation rules, so
+    # permuting them is a real edit with no consequence. system_rules:core is
+    # not interchangeable here: one task does depend on its order.
     injector = _injector(mutators=[MisorderInstructions()])
-    report = await injector.sweep(default_harness(), components=["system_rules:core"])
+    report = await injector.sweep(default_harness(), components=["system_rules:escalation"])
 
     assert len(report.faults) == 1
     assert report.faults[0].expected_flips == []

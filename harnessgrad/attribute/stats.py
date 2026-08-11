@@ -1,8 +1,9 @@
 """Wilson intervals and the stopping rule the prober peeks with.
 
 Every number the causal layer reports comes from here, so this module owns the
-two decisions that make a probe a measurement instead of an anecdote: how wide
-the interval is, and when it is allowed to stop buying rollouts.
+decisions that make a probe a measurement instead of an anecdote: how wide the
+interval is, when the campaign may stop buying rollouts, and how much evidence a
+verdict of CAUSAL costs.
 """
 
 from __future__ import annotations
@@ -18,11 +19,19 @@ norm = load("scipy.stats").norm
 proportion_confint = load("statsmodels.stats.proportion").proportion_confint
 
 __all__ = [
+    "MIN_CAUSAL_EFFECT",
+    "MIN_CAUSAL_TRIALS",
     "StopReason",
     "StoppingRule",
     "wilson_interval",
     "z_critical",
 ]
+
+# A verdict of CAUSAL is what lets a gradient exist, so it needs evidence rather
+# than arithmetic. Wilson's lower bound clears zero on a single flip out of a
+# single trial, which is why both floors are here and neither is zero.
+MIN_CAUSAL_TRIALS = 3
+MIN_CAUSAL_EFFECT = 0.2
 
 
 def z_critical(alpha: float) -> float:
@@ -77,8 +86,9 @@ class StoppingRule:
 
     alpha: float = DEFAULT_ALPHA
     max_looks: int = 3
-    min_effect: float = 0.0
+    min_effect: float = MIN_CAUSAL_EFFECT
     futility: float = 0.5
+    min_trials: int = MIN_CAUSAL_TRIALS
 
     def __post_init__(self) -> None:
         if not 0.0 < self.alpha < 1.0:
@@ -87,14 +97,25 @@ class StoppingRule:
             raise ValueError("max_looks must be at least 1")
         if not 0.0 <= self.min_effect < self.futility <= 1.0:
             raise ValueError("need 0 <= min_effect < futility <= 1")
+        if self.min_trials < 1:
+            raise ValueError("min_trials must be at least 1")
 
     @classmethod
     def from_budget(
-        cls, budget: ProbeBudget, *, min_effect: float = 0.0, futility: float = 0.5
+        cls,
+        budget: ProbeBudget,
+        *,
+        min_effect: float = MIN_CAUSAL_EFFECT,
+        futility: float = 0.5,
+        min_trials: int = MIN_CAUSAL_TRIALS,
     ) -> StoppingRule:
         looks = budget.max_seeds_per_intervention - budget.min_seeds + 1
         return cls(
-            alpha=budget.alpha, max_looks=max(1, looks), min_effect=min_effect, futility=futility
+            alpha=budget.alpha,
+            max_looks=max(1, looks),
+            min_effect=min_effect,
+            futility=futility,
+            min_trials=min_trials,
         )
 
     @property
@@ -107,6 +128,10 @@ class StoppingRule:
     def decide(self, successes: int, trials: int, look: int) -> StopReason:
         """Verdict after `look` rounds, 1-based.
 
+        Below `min_trials` there is no verdict in either direction, however the
+        interval falls. One trial that flipped is an anecdote, and calling it
+        causal is how a probe stops being a measurement.
+
         Cleared is the exoneration branch and it needs its own threshold: an
         interval whose upper bound is under `futility` rules out an effect big
         enough to be worth an edit, which is a real conclusion, while "we saw no
@@ -114,6 +139,8 @@ class StoppingRule:
         """
         if look < 1:
             raise ValueError("look is 1-based")
+        if trials < self.min_trials:
+            return StopReason.EXHAUSTED if look >= self.max_looks else StopReason.CONTINUE
         low, high = self.interval(successes, trials)
         if low > self.min_effect:
             return StopReason.CAUSAL

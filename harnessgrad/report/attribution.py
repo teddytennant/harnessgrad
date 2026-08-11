@@ -1,16 +1,32 @@
 """The M1 measurement: inject faults, attribute them, score the answers.
 
-The question this file exists to answer is the one from SPEC section 11. Damage
-one component of a known good harness, run the suite, hand the failures to the
-attribution engine, and count how often each of the three signals names the
-component that was actually damaged. Structural is free, reflective costs one
-diagnoser call per cluster, causal costs rollouts. The table prices all three.
+SPEC section 11 asks one question. Damage one component of a known good harness,
+run the suite, hand the failures to the attribution engine, and count how often
+each of the three signals names the component that was actually damaged.
+Structural is free, reflective costs one diagnoser call per cluster, causal buys
+rollouts, and the table prices all three.
 
-Two scores, following Who&When so the numbers are comparable to its 53.5% and
-14.2%. Component level asks whether the blamed component is the damaged one.
-Step level asks whether the blamed component is the damaged one *and* the span
-it was localized to is the span where the damage first changed behaviour, which
-is a strictly harder question and is where LLM attribution collapses.
+Four rules this file follows, because breaking them produced numbers that could
+not come out wrong.
+
+Localization is never measured by repairing the blamed component. Restoring the
+damaged component rebuilds the intact harness byte for byte, so diffing that run
+against the damaged one recomputes the ground truth instead of predicting it.
+Every arm localizes with the same free heuristic instead, the first unsatisfied
+span of the cluster's terminal kind, which can miss and on the mock suite does
+not. That is a result about the suite and the report says so in a caveat rather
+than letting a perfect column pass for a hard one.
+
+Coverage is reported next to accuracy. A campaign where most mutators decline and
+most faults change nothing is a campaign whose accuracy describes a handful of
+mutators, and the reader sees that before the percentages.
+
+The structural arm is scored on the property the spec claims for it. Section 5
+claims an exact one-directional rule-out and a working set of 3-10, not ranking
+quality, so both get measured and the rule-out gets to fail.
+
+Every accuracy carries the count it was computed over, and any advantage an arm
+holds by construction rather than by measurement is emitted as a caveat.
 """
 
 from __future__ import annotations
@@ -27,14 +43,19 @@ from harnessgrad.attribute.reflective import LLMClient, ReflectiveRanker
 from harnessgrad.attribute.structural import StructuralAttributor, focus_span_id
 from harnessgrad.cluster import cluster_failures, consensus_gate, observe_all
 from harnessgrad.env.mock import MockEnvironment, default_harness, default_suite
-from harnessgrad.predict.faultgen import BUILTIN_MUTATORS, FaultInjector, FaultMutator, FaultOutcome
+from harnessgrad.predict.faultgen import (
+    BUILTIN_MUTATORS,
+    FaultInjector,
+    FaultMutator,
+    FaultOutcome,
+    FaultPlan,
+)
 from harnessgrad.report.standin import CallCounter, KeywordDiagnoser
 from harnessgrad.types import (
     ComponentKind,
     Environment,
     FailureCluster,
     Harness,
-    Intervention,
     ProbeBudget,
     Task,
     TaskSuite,
@@ -44,12 +65,20 @@ from harnessgrad.types import (
 
 __all__ = [
     "ARMS",
+    "INJECTION_KIND",
+    "INVERSE_PROBE",
+    "LOCALIZER",
     "ArmMetrics",
     "ArmResult",
     "CampaignConfig",
+    "Caveat",
     "ConfusionRow",
+    "CoverageRow",
     "ExonerationAudit",
     "M1Result",
+    "RuleOutAudit",
+    "decisive_span",
+    "localize_span",
     "run_campaign",
 ]
 
@@ -58,6 +87,14 @@ __all__ = [
 ARMS: tuple[str, ...] = ("structural", "reflective", "causal")
 
 SATISFIED = "satisfied"
+
+# How FaultInjector damages a component, and the probe that exactly undoes it.
+# Named here so the caveat about the two matching is emitted by a live check on
+# what the prober bought rather than written into a caption by hand.
+INJECTION_KIND = "substitute"
+INVERSE_PROBE = "restore"
+
+LOCALIZER = "first unsatisfied span of the cluster's terminal kind"
 
 
 @dataclass(frozen=True)
@@ -91,12 +128,22 @@ class ArmResult(BaseModel):
     mutator: str
     truth_component: str
     cluster_id: str
+    gated: bool = False
     task_ids: list[str] = Field(default_factory=list)
+    universe: int = 0
     ranked: list[str] = Field(default_factory=list)
     blamed: str = ""
     truth_rank: int | None = None
     span_hits: dict[str, bool] = Field(default_factory=dict)
     step_hits: dict[str, bool] = Field(default_factory=dict)
+    unlabeled_tasks: list[str] = Field(default_factory=list)
+    ruled_out: list[str] = Field(default_factory=list)
+    probed: list[str] = Field(default_factory=list)
+    probe_kinds: list[str] = Field(default_factory=list)
+    probe_strategy: str = ""
+    oracle_probe: bool = False
+    trials: int = 0
+    blame_trials: int | None = None
     exonerated: list[str] = Field(default_factory=list)
     rollouts: float = 0.0
     llm_calls: int = 0
@@ -106,12 +153,23 @@ class ArmResult(BaseModel):
         return self.blamed == self.truth_component
 
     @property
+    def truth_ruled_out(self) -> bool:
+        """The free mask said the component we damaged provably was not in the room."""
+        return self.truth_component in self.ruled_out
+
+    @property
     def cleared_truth(self) -> bool:
         """The probe told us the component we damaged is innocent. The worst error."""
         return self.truth_component in self.exonerated
 
+    @property
+    def working_set(self) -> int:
+        return self.universe - len(self.ruled_out)
+
 
 class ArmMetrics(BaseModel):
+    """Totals for one arm. Every rate below divides by a count that is also here."""
+
     model_config = ConfigDict(extra="forbid")
 
     arm: str
@@ -119,10 +177,22 @@ class ArmMetrics(BaseModel):
     component_hits: int = 0
     top3_hits: int = 0
     reciprocal_rank: float = 0.0
+    truth_unranked: int = 0
+    span_labeled: int = 0
     span_hits: int = 0
     step_hits: int = 0
+    gated_pairs: int = 0
+    gated_component_hits: int = 0
+    gated_clusters: int = 0
     rollouts: float = 0.0
     llm_calls: int = 0
+    trials: int = 0
+    blame_trials: int = 0
+    blame_measured: int = 0
+    measured_pairs: int = 0
+    measured_hits: int = 0
+    guessed_pairs: int = 0
+    guessed_hits: int = 0
     false_exonerations: int = 0
     clusters: int = 0
 
@@ -131,17 +201,43 @@ class ArmMetrics(BaseModel):
         return self.component_hits / self.n_pairs if self.n_pairs else 0.0
 
     @property
+    def gated_component_accuracy(self) -> float:
+        """The same score over clusters with three or more distinct tasks behind them."""
+        return self.gated_component_hits / self.gated_pairs if self.gated_pairs else 0.0
+
+    @property
     def top3_accuracy(self) -> float:
         return self.top3_hits / self.n_pairs if self.n_pairs else 0.0
 
     @property
+    def reachable(self) -> float:
+        """Share of pairs where the damaged component was on the candidate list at all.
+
+        The ceiling on this arm's accuracy. Everything below it is a ranking
+        problem; everything above it is unreachable without widening candidates.
+        """
+        if not self.n_pairs:
+            return 0.0
+        return (self.n_pairs - self.truth_unranked) / self.n_pairs
+
+    @property
+    def span_unlabeled(self) -> int:
+        """Pairs where no span carried the outcome the damage changed.
+
+        Nothing to predict against, so they are held out of the span and step
+        denominators rather than scored as misses.
+        """
+        return self.n_pairs - self.span_labeled
+
+    @property
     def span_accuracy(self) -> float:
-        """Right span, whatever it blamed. Separates localizing from attributing."""
-        return self.span_hits / self.n_pairs if self.n_pairs else 0.0
+        """How often the shared localizer named the span the damage first broke."""
+        return self.span_hits / self.span_labeled if self.span_labeled else 0.0
 
     @property
     def step_accuracy(self) -> float:
-        return self.step_hits / self.n_pairs if self.n_pairs else 0.0
+        """Right component and right span, over the pairs that have a span to get right."""
+        return self.step_hits / self.span_labeled if self.span_labeled else 0.0
 
     @property
     def mrr(self) -> float:
@@ -150,6 +246,46 @@ class ArmMetrics(BaseModel):
     @property
     def rollouts_per_cluster(self) -> float:
         return self.rollouts / self.clusters if self.clusters else 0.0
+
+    @property
+    def trials_per_blame(self) -> float:
+        """Trials bought on the component this arm ended up blaming."""
+        return self.blame_trials / self.blame_measured if self.blame_measured else 0.0
+
+    @property
+    def measured_accuracy(self) -> float:
+        """Accuracy on the blames that had a probe behind them."""
+        return self.measured_hits / self.measured_pairs if self.measured_pairs else 0.0
+
+    @property
+    def guessed_accuracy(self) -> float:
+        """Accuracy on the blames the probe never bought a trial on.
+
+        These sit in the causal arm's headline number and are not causal. Splitting
+        them out is the difference between pricing the probe and pricing the free
+        signals it fell back to.
+        """
+        return self.guessed_hits / self.guessed_pairs if self.guessed_pairs else 0.0
+
+
+class CoverageRow(BaseModel):
+    """What one mutator, or one component kind, contributed to the campaign."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    planned: int = 0
+    declined: int = 0
+    built: int = 0
+    inert: int = 0
+    live: int = 0
+    components: int = 0
+    components_live: int = 0
+
+    @property
+    def live_rate(self) -> float:
+        """Live faults over built ones. Declines are not counted against a mutator."""
+        return self.live / self.built if self.built else 0.0
 
 
 class ConfusionRow(BaseModel):
@@ -161,12 +297,62 @@ class ConfusionRow(BaseModel):
     count: int
 
 
-class ExonerationAudit(BaseModel):
-    """Exonerations are labeled negatives, so their quality is a headline number."""
+class RuleOutAudit(BaseModel):
+    """The one property SPEC section 5 calls exact, measured instead of assumed.
+
+    A rule-out claim is one component the mask says provably could not have caused
+    the spans on the causal path. Exactly one component per cluster is guilty, so a
+    cluster contributes at most one false claim, and the cluster level violation
+    count is the number that matters more than the claim level precision.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     arm: str
+    clusters: int = 0
+    universe_total: int = 0
+    claims: int = 0
+    false_claims: int = 0
+    working_set_total: int = 0
+    truth_unranked: int = 0
+
+    @property
+    def precision(self) -> float:
+        return (self.claims - self.false_claims) / self.claims if self.claims else 0.0
+
+    @property
+    def violation_rate(self) -> float:
+        """Clusters whose mask excluded the component that was actually damaged."""
+        return self.false_claims / self.clusters if self.clusters else 0.0
+
+    @property
+    def mean_universe(self) -> float:
+        return self.universe_total / self.clusters if self.clusters else 0.0
+
+    @property
+    def mean_working_set(self) -> float:
+        return self.working_set_total / self.clusters if self.clusters else 0.0
+
+    @property
+    def reduction(self) -> float:
+        return 1.0 - self.mean_working_set / self.mean_universe if self.universe_total else 0.0
+
+
+class ExonerationAudit(BaseModel):
+    """Exonerations are labeled negatives, so their quality is a headline number.
+
+    `clusters_probing_truth` is the denominator that can be wrong. A probe cannot
+    falsely clear a component it never bought a trial on, so precision measured
+    over every clearance mostly measures how many innocent components were in the
+    room. The rate over clusters that did probe the culprit is the real one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    arm: str
+    clusters: int = 0
+    clusters_probing_truth: int = 0
+    clusters_clearing: int = 0
     cleared: int = 0
     correctly_cleared: int = 0
     false_exonerations: int = 0
@@ -175,12 +361,31 @@ class ExonerationAudit(BaseModel):
     def precision(self) -> float:
         return self.correctly_cleared / self.cleared if self.cleared else 0.0
 
+    @property
+    def truth_clearance_rate(self) -> float:
+        if not self.clusters_probing_truth:
+            return 0.0
+        return self.false_exonerations / self.clusters_probing_truth
+
+
+class Caveat(BaseModel):
+    """Something in the table that a reader should discount, with its size."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    arm: str
+    label: str
+    detail: str
+
 
 class M1Result(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     environment: str
     diagnoser: str
+    localizer: str = LOCALIZER
+    probe_strategy: str = ""
+    oracle_probe: bool = False
     damage_seeds: list[int] = Field(default_factory=list)
     top_k: int = 0
     faults_planned: int = 0
@@ -188,12 +393,22 @@ class M1Result(BaseModel):
     faults_live: int = 0
     faults_inert: int = 0
     faults_declined: int = 0
+    mutators_total: int = 0
+    mutators_live: int = 0
+    components_total: int = 0
+    components_damaged: list[str] = Field(default_factory=list)
+    kinds_total: int = 0
+    kinds_live: int = 0
+    taxonomy_kinds: int = len(ComponentKind)
+    mutator_coverage: list[CoverageRow] = Field(default_factory=list)
+    kind_coverage: list[CoverageRow] = Field(default_factory=list)
     clusters: int = 0
     clusters_gated: int = 0
-    components_damaged: list[str] = Field(default_factory=list)
     metrics: list[ArmMetrics] = Field(default_factory=list)
     confusion: list[ConfusionRow] = Field(default_factory=list)
+    rule_out: RuleOutAudit | None = None
     exoneration: ExonerationAudit | None = None
+    caveats: list[Caveat] = Field(default_factory=list)
     results: list[ArmResult] = Field(default_factory=list)
     seconds: float = 0.0
 
@@ -208,7 +423,7 @@ class M1Result(BaseModel):
 
 
 # --------------------------------------------------------------------------
-# Ground truth
+# Ground truth and prediction
 # --------------------------------------------------------------------------
 
 
@@ -218,6 +433,9 @@ def _satisfied(trace: Trace) -> dict[str, float]:
 
 def decisive_span(intact: Trace, damaged: Trace) -> str:
     """First span whose outcome the damage actually changed.
+
+    Ground truth only. It needs both runs, so nothing that scores itself against
+    it is allowed to compute it, and the arms below do not.
 
     Falls back to the first span the damaged run failed on, which covers the case
     where damage removed the span entirely instead of failing it.
@@ -233,14 +451,124 @@ def decisive_span(intact: Trace, damaged: Trace) -> str:
     return ""
 
 
+def localize_span(trace: Trace, cluster: FailureCluster) -> str:
+    """Where an arm says the failure happened, from the failing run alone.
+
+    This is the span the engine sliced on, so it is the arm's own answer and not a
+    separate estimator bolted on for scoring. It is also shared by all three arms,
+    because none of the three produces a span of its own. Consequence: step level
+    separates the arms only through which component they blamed.
+    """
+    return focus_span_id(trace, cluster.signature.terminal_span_kind)
+
+
 @dataclass(frozen=True)
 class _Case:
-    """One live fault, its damaged harness, and the ground truth about it."""
+    """One live fault, its damaged harness, and the ground truth about it.
+
+    `mutator` is the mutator's name rather than its MutatorKind, so a row in the
+    coverage table and a row in the confusion matrix mean the same thing.
+    """
 
     outcome: FaultOutcome
+    mutator: str
     truth_steps: dict[str, str]
     traces: dict[str, Trace]
     verdicts: dict[str, Verdict]
+
+
+# --------------------------------------------------------------------------
+# Coverage
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class _Cover:
+    """Mutable twin of CoverageRow, kept separate so the emitted model stays frozen."""
+
+    planned: int = 0
+    declined: int = 0
+    built: int = 0
+    live: int = 0
+    components: set[str] = field(default_factory=set)
+    components_live: set[str] = field(default_factory=set)
+
+    def row(self, label: str) -> CoverageRow:
+        return CoverageRow(
+            label=label,
+            planned=self.planned,
+            declined=self.declined,
+            built=self.built,
+            inert=self.built - self.live,
+            live=self.live,
+            components=len(self.components),
+            components_live=len(self.components_live),
+        )
+
+
+class _Coverage:
+    """Per mutator and per kind counts, so accuracy is never read without them.
+
+    Three states a planned fault can end in. Declined means the mutator looked at
+    the text and said it had nothing to change. Inert means it changed the text
+    and no task noticed. Live means at least one task failed under it.
+
+    Rows are keyed on the mutator's own name and not on its MutatorKind, because
+    several mutators share a kind and they do not share a live rate. Two variants
+    of degrade_tool_output filed under one label would hide that one of them never
+    fires on this suite.
+    """
+
+    def __init__(
+        self,
+        plans: Sequence[FaultPlan],
+        kinds: Mapping[str, ComponentKind],
+        mutators: Sequence[str] = (),
+    ) -> None:
+        self.kinds = kinds
+        self.by_mutator: dict[str, _Cover] = {}
+        self.by_kind: dict[str, _Cover] = {}
+        self.plan_of = {p.fault_id: p for p in plans}
+        # A mutator that applies to nothing in this harness still gets a row. An
+        # all-zero row is the point: it says the campaign never tried.
+        for name in mutators:
+            self._mutator(name)
+        for plan in plans:
+            kind = kinds[plan.component_id]
+            for cover in (self._mutator(plan.mutator), self._kind(kind)):
+                cover.planned += 1
+                cover.components.add(plan.component_id)
+
+    def _mutator(self, name: str) -> _Cover:
+        return self.by_mutator.setdefault(name, _Cover())
+
+    def _kind(self, kind: ComponentKind) -> _Cover:
+        return self.by_kind.setdefault(kind.value, _Cover())
+
+    def mutator_of(self, fault_id: str, fallback: str) -> str:
+        plan = self.plan_of.get(fault_id)
+        return plan.mutator if plan is not None else fallback
+
+    def declined(self, fault_id: str) -> None:
+        plan = self.plan_of.get(fault_id)
+        if plan is None:
+            return
+        self._mutator(plan.mutator).declined += 1
+        self._kind(self.kinds[plan.component_id]).declined += 1
+
+    def built(self, mutator: str, component_id: str, *, live: bool) -> None:
+        kind = self.kinds[component_id]
+        for cover in (self._mutator(mutator), self._kind(kind)):
+            cover.built += 1
+            if live:
+                cover.live += 1
+                cover.components_live.add(component_id)
+
+    def mutator_rows(self) -> list[CoverageRow]:
+        return [self.by_mutator[name].row(name) for name in sorted(self.by_mutator)]
+
+    def kind_rows(self) -> list[CoverageRow]:
+        return [self.by_kind[name].row(name) for name in sorted(self.by_kind)]
 
 
 # --------------------------------------------------------------------------
@@ -251,6 +579,7 @@ class _Case:
 @dataclass
 class _Tally:
     metrics: ArmMetrics
+    rule_out: RuleOutAudit
     exoneration: ExonerationAudit
     confusion: dict[tuple[str, str], int] = field(default_factory=dict)
 
@@ -284,11 +613,20 @@ async def run_campaign(
         trace = await env.rollout(harness, task, seed=cfg.rollout_seed)
         intact[task.id] = trace
 
-    injector = FaultInjector(env, suite, mutators=mutators, run_id="m1-report")
-    declined: list[tuple[str, str]] = []
-    planned = len(injector.plan(harness, seeds=cfg.damage_seeds))
+    refs = harness.components()
+    kinds: dict[str, ComponentKind] = {cid: ref.kind for cid, ref in refs.items()}
 
-    tallies = {arm: _Tally(ArmMetrics(arm=arm), ExonerationAudit(arm=arm)) for arm in cfg.arms}
+    injector = FaultInjector(env, suite, mutators=mutators, run_id="m1-report")
+    plans = injector.plan(harness, seeds=cfg.damage_seeds)
+    if cfg.max_faults is not None:
+        plans = plans[: cfg.max_faults]
+    coverage = _Coverage(plans, kinds, [m.name for m in injector.mutators])
+    declined: list[tuple[str, str]] = []
+
+    tallies = {
+        arm: _Tally(ArmMetrics(arm=arm), RuleOutAudit(arm=arm), ExonerationAudit(arm=arm))
+        for arm in cfg.arms
+    }
     results: list[ArmResult] = []
     built = 0
     live = 0
@@ -306,68 +644,96 @@ async def run_campaign(
     async for outcome in outcomes:
         built += 1
         failures = outcome.failures()
+        mutator = coverage.mutator_of(outcome.fault.fault_id, outcome.fault.mutator.value)
+        coverage.built(mutator, outcome.fault.component_id, live=bool(failures))
         if not failures:
             continue
         live += 1
         damaged_components.add(outcome.fault.component_id)
         case = _Case(
             outcome=outcome,
+            mutator=mutator,
             truth_steps={
                 task.id: decisive_span(intact[task.id], trace) for task, trace, _ in failures
             },
             traces={trace.trace_id: trace for _, trace, _ in failures},
             verdicts={trace.trace_id: verdict for _, trace, verdict in failures},
         )
-        clusters, gated = _clusters(failures)
+        clusters, gated_ids = _clusters(failures)
         clusters_seen += len(clusters)
-        clusters_gated += gated
+        clusters_gated += len(gated_ids)
         for cluster in clusters:
+            gated = cluster.id in gated_ids
             for arm in cfg.arms:
-                result = await _run_arm(arm, cfg, env, suite, case, cluster, client)
+                result = await _run_arm(
+                    arm, cfg, env, suite, case, cluster, client, kinds, gated=gated
+                )
                 results.append(result)
                 _tally(tallies[arm], result)
 
+    for fault_id, _ in declined:
+        coverage.declined(fault_id)
+
+    mutator_rows = coverage.mutator_rows()
+    kind_rows = coverage.kind_rows()
     metrics = [tallies[arm].metrics for arm in cfg.arms]
     causal_arm = "causal" if "causal" in cfg.arms else cfg.arms[0]
+    free_arm = "structural" if "structural" in cfg.arms else cfg.arms[0]
     confusion = [
         ConfusionRow(arm=arm, truth=truth, blamed=blamed, count=n)
         for arm in cfg.arms
         for (truth, blamed), n in sorted(tallies[arm].confusion.items())
     ]
 
+    probed = next((r for r in results if r.probe_strategy), None)
     return M1Result(
         environment=env.capabilities().name,
         diagnoser=name,
+        probe_strategy=probed.probe_strategy if probed else "",
+        oracle_probe=bool(probed and probed.oracle_probe),
         damage_seeds=list(cfg.damage_seeds),
         top_k=cfg.top_k,
-        faults_planned=planned,
+        faults_planned=len(plans),
         faults_built=built,
         faults_live=live,
         faults_inert=built - live,
         faults_declined=len(declined),
+        mutators_total=len(mutator_rows),
+        mutators_live=sum(1 for row in mutator_rows if row.live),
+        components_total=len(refs),
+        components_damaged=sorted(damaged_components),
+        kinds_total=len(kind_rows),
+        kinds_live=sum(1 for row in kind_rows if row.live),
+        mutator_coverage=mutator_rows,
+        kind_coverage=kind_rows,
         clusters=clusters_seen,
         clusters_gated=clusters_gated,
-        components_damaged=sorted(damaged_components),
         metrics=metrics,
         confusion=confusion,
+        rule_out=tallies[free_arm].rule_out,
         exoneration=tallies[causal_arm].exoneration,
+        caveats=_caveats(cfg, client, results, tallies[free_arm].rule_out),
         results=results,
         seconds=time.monotonic() - started,
     )
 
 
-def _clusters(failures: Sequence[tuple[Task, Trace, Verdict]]) -> tuple[list[FailureCluster], int]:
-    """Every cluster, plus how many of them clear the consensus gate.
+def _clusters(
+    failures: Sequence[tuple[Task, Trace, Verdict]],
+) -> tuple[list[FailureCluster], set[str]]:
+    """Every cluster, plus the ids of those that clear the consensus gate.
 
-    Attribution is scored on all of them. The gate is a policy about which
-    clusters may produce an edit, not about which failures can be attributed, and
-    scoring only the gated ones would throw away most of the single-task faults
-    that a fault campaign is made of. Nothing here emits a Gradient, and the
-    Gradient type refuses fewer than three supporting tasks on its own.
+    Attribution is scored on all of them and reported both ways. The gate is a
+    policy about which clusters may produce an edit, not about which failures can
+    be attributed, and scoring only the gated ones would throw away most of the
+    single-task faults that a fault campaign is made of. Nothing here emits a
+    Gradient, and the Gradient type refuses fewer than three supporting tasks on
+    its own.
     """
     clusters = cluster_failures(observe_all(failures))
-    gated = len(consensus_gate(clusters).admitted) if clusters else 0
-    return clusters, gated
+    if not clusters:
+        return clusters, set()
+    return clusters, set(consensus_gate(clusters).admitted_ids)
 
 
 async def _run_arm(
@@ -378,11 +744,11 @@ async def _run_arm(
     case: _Case,
     cluster: FailureCluster,
     client: LLMClient,
+    universe: Mapping[str, ComponentKind],
+    *,
+    gated: bool,
 ) -> ArmResult:
     damaged = case.outcome.harness
-    universe: Mapping[str, ComponentKind] = {
-        cid: ref.kind for cid, ref in damaged.components().items()
-    }
     traces = [case.traces[tid] for tid in cluster.trace_ids if tid in case.traces]
     verdicts = {tid: case.verdicts[tid] for tid in cluster.trace_ids if tid in case.verdicts}
 
@@ -400,69 +766,55 @@ async def _run_arm(
     blamed = ranked[0] if ranked else ""
     truth = case.outcome.fault.component_id
     truth_rank = ranked.index(truth) + 1 if truth in ranked else None
-    rollouts = report.rollouts_spent
 
+    trials = {c.intervention.component_id: c.n_trials for c in report.campaigns}
     span_hits: dict[str, bool] = {}
     step_hits: dict[str, bool] = {}
+    unlabeled: list[str] = []
     for task_id in sorted(set(cluster.task_ids)):
         truth_span = case.truth_steps.get(task_id, "")
-        if arm == "causal":
-            predicted, spent = await _causal_step(env, damaged, suite, task_id, blamed, case)
-            rollouts += spent
-        else:
-            predicted = _heuristic_step(case, cluster, task_id)
-        span_hits[task_id] = bool(truth_span) and predicted == truth_span
+        if not truth_span:
+            # No span carries the outcome the damage changed, so there is nothing
+            # to score a localization against. Counted, never scored as a miss.
+            unlabeled.append(task_id)
+            continue
+        span_hits[task_id] = _localize(case, cluster, task_id) == truth_span
         step_hits[task_id] = span_hits[task_id] and blamed == truth
 
     return ArmResult(
         arm=arm,
         fault_id=case.outcome.fault.fault_id,
-        mutator=case.outcome.fault.mutator.value,
+        mutator=case.mutator,
         truth_component=truth,
         cluster_id=cluster.id,
+        gated=gated,
         task_ids=sorted(set(cluster.task_ids)),
+        universe=len(universe),
         ranked=ranked,
         blamed=blamed,
         truth_rank=truth_rank,
         span_hits=span_hits,
         step_hits=step_hits,
+        unlabeled_tasks=unlabeled,
+        ruled_out=list(report.ruled_out),
+        probed=sorted(trials),
+        probe_kinds=sorted({c.intervention.kind for c in report.campaigns}),
+        probe_strategy=report.probe_strategy if report.campaigns else "",
+        oracle_probe=report.oracle_probe and bool(report.campaigns),
+        trials=sum(trials.values()),
+        blame_trials=trials.get(blamed),
         exonerated=list(report.exonerated),
-        rollouts=rollouts,
+        rollouts=report.rollouts_spent,
         llm_calls=counter.calls,
     )
 
 
-def _heuristic_step(case: _Case, cluster: FailureCluster, task_id: str) -> str:
-    """What a free method can say about which step broke: the first unsatisfied one."""
+def _localize(case: _Case, cluster: FailureCluster, task_id: str) -> str:
     for tid in cluster.trace_ids:
         trace = case.traces.get(tid)
         if trace is not None and trace.task_id == task_id:
-            return focus_span_id(trace, cluster.signature.terminal_span_kind)
+            return localize_span(trace, cluster)
     return ""
-
-
-async def _causal_step(
-    env: Environment,
-    damaged: Harness,
-    suite: TaskSuite,
-    task_id: str,
-    blamed: str,
-    case: _Case,
-) -> tuple[str, float]:
-    """Measure the step instead of guessing it: repair the suspect and diff the spans.
-
-    Wrong suspect means no span changes and no step is named, which is the right
-    answer to give: the localization is only as good as the attribution under it.
-    """
-    if not blamed:
-        return "", 0.0
-    task = suite.get(task_id)
-    before = next((tr for tr in case.traces.values() if tr.task_id == task_id), None)
-    if before is None:
-        return "", 0.0
-    repaired = damaged.with_intervention(Intervention(component_id=blamed, kind="restore"))
-    after = await env.rollout(repaired, task, seed=before.seed)
-    return decisive_span(after, before), 1.0
 
 
 def _tally(tally: _Tally, result: ArmResult) -> None:
@@ -472,21 +824,151 @@ def _tally(tally: _Tally, result: ArmResult) -> None:
     m.clusters += 1
     m.rollouts += result.rollouts
     m.llm_calls += result.llm_calls
+    m.trials += result.trials
+    if result.blame_trials is not None:
+        m.blame_trials += result.blame_trials
+        m.blame_measured += 1
+        m.measured_pairs += pairs
+        m.measured_hits += pairs if result.component_hit else 0
+    else:
+        m.guessed_pairs += pairs
+        m.guessed_hits += pairs if result.component_hit else 0
     if result.component_hit:
         m.component_hits += pairs
-    if result.truth_rank is not None:
+    if result.truth_rank is None:
+        m.truth_unranked += pairs
+    else:
         if result.truth_rank <= 3:
             m.top3_hits += pairs
         m.reciprocal_rank += pairs / result.truth_rank
+    if result.gated:
+        m.gated_clusters += 1
+        m.gated_pairs += pairs
+        if result.component_hit:
+            m.gated_component_hits += pairs
+    m.span_labeled += len(result.span_hits)
     m.span_hits += sum(1 for hit in result.span_hits.values() if hit)
     m.step_hits += sum(1 for hit in result.step_hits.values() if hit)
 
     key = (result.truth_component, result.blamed or "<none>")
     tally.confusion[key] = tally.confusion.get(key, 0) + 1
 
+    ruling = tally.rule_out
+    ruling.clusters += 1
+    ruling.universe_total += result.universe
+    ruling.claims += len(result.ruled_out)
+    ruling.working_set_total += result.working_set
+    if result.truth_ruled_out:
+        ruling.false_claims += 1
+    if result.truth_rank is None:
+        ruling.truth_unranked += 1
+
     audit = tally.exoneration
+    audit.clusters += 1
+    if result.truth_component in result.probed:
+        audit.clusters_probing_truth += 1
+    if result.exonerated:
+        audit.clusters_clearing += 1
     audit.cleared += len(result.exonerated)
     audit.correctly_cleared += sum(1 for c in result.exonerated if c != result.truth_component)
     if result.cleared_truth:
         audit.false_exonerations += 1
         m.false_exonerations += 1
+
+
+def _caveats(
+    cfg: CampaignConfig,
+    client: LLMClient,
+    results: Sequence[ArmResult],
+    rule_out: RuleOutAudit,
+) -> list[Caveat]:
+    """Every advantage or defect the run can detect about itself.
+
+    All of these are read off the run rather than written down, so an arm that
+    stops holding an advantage stops claiming one.
+    """
+    out: list[Caveat] = []
+
+    probed = [r for r in results if r.probe_strategy]
+    if probed:
+        probed_truth = sum(1 for r in probed if r.truth_component in r.probed)
+        name = probed[0].probe_strategy
+        parts = [
+            f"the {name} strategy bought every trial behind this arm, and it probed the "
+            f"damaged component in {probed_truth} of {len(probed)} clusters"
+        ]
+        if probed[0].oracle_probe:
+            parts.append(
+                "the engine reports it as an oracle: it needs the component's original text "
+                "to run, so the arm's numbers are a ceiling on what it could do and not a "
+                "result it earned"
+            )
+        if INVERSE_PROBE in probed[0].probe_kinds:
+            parts.append(
+                f"the intervention is {INVERSE_PROBE}, the exact inverse of the "
+                f"{INJECTION_KIND} that injected the fault, so probing the damaged component "
+                f"rebuilds the intact harness byte for byte"
+            )
+        out.append(
+            Caveat(
+                arm=probed[0].arm,
+                label="probe is an oracle" if probed[0].oracle_probe else "probe strategy",
+                detail="; ".join(parts),
+            )
+        )
+
+    first = cfg.arms[0] if cfg.arms else ""
+    own = [r for r in results if r.arm == first]
+    labeled = sum(len(r.span_hits) for r in own)
+    span_hits = sum(1 for r in own for hit in r.span_hits.values() if hit)
+    unlabeled = sum(len(r.unlabeled_tasks) for r in own)
+    if own:
+        parts = [
+            f"no arm produces a span of its own, so all of them localize with the {LOCALIZER} "
+            f"and the span column is identical across arms"
+        ]
+        if span_hits == labeled:
+            parts.append(
+                f"it named the decisive span on all {labeled} labeled pairs, so on this "
+                f"environment the step column is the component column restricted to those "
+                f"pairs and carries nothing of its own"
+            )
+        else:
+            parts.append(
+                f"it missed {labeled - span_hits} of {labeled} labeled pairs, and those "
+                f"misses are the only thing separating step level from component level"
+            )
+        if unlabeled:
+            parts.append(
+                f"a further {unlabeled} pairs have no decisive span in the ground truth, "
+                f"because the check they failed is not tied to any span outcome, and they are "
+                f"held out of both denominators rather than scored"
+            )
+        out.append(Caveat(arm="all", label="localization is shared", detail="; ".join(parts)))
+
+    if isinstance(client, KeywordDiagnoser):
+        out.append(
+            Caveat(
+                arm="reflective",
+                label="diagnoser is a stand-in",
+                detail=(
+                    "the reflective arm ran against the offline keyword diagnoser, not a "
+                    "language model, so its level is a floor and not a measurement of any model"
+                ),
+            )
+        )
+
+    if rule_out.false_claims:
+        out.append(
+            Caveat(
+                arm="structural",
+                label="rule-out is not exact here",
+                detail=(
+                    f"the zero-bytes rule-out excluded the damaged component in "
+                    f"{rule_out.false_claims} of {rule_out.clusters} clusters, so the direction "
+                    f"SPEC section 5 calls exact does not hold on this environment"
+                ),
+            )
+        )
+
+    return out

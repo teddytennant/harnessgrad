@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from harnessgrad.attribute.stats import StoppingRule, StopReason, wilson_interval, z_critical
+from harnessgrad.attribute.stats import (
+    MIN_CAUSAL_EFFECT,
+    MIN_CAUSAL_TRIALS,
+    StoppingRule,
+    StopReason,
+    wilson_interval,
+    z_critical,
+)
 from harnessgrad.types import ProbeBudget
 
 
@@ -99,7 +106,49 @@ def test_an_undecided_campaign_at_the_last_look_is_exhausted_not_cleared() -> No
 def test_min_effect_raises_the_bar_for_calling_something_causal() -> None:
     strict = StoppingRule(alpha=0.05, max_looks=1, min_effect=0.4)
     assert strict.decide(1, 100, look=1) is StopReason.CLEARED
-    assert StoppingRule(alpha=0.05, max_looks=1).decide(1, 100, look=1) is StopReason.CAUSAL
+    loose = StoppingRule(alpha=0.05, max_looks=1, min_effect=0.0)
+    assert loose.decide(1, 100, look=1) is StopReason.CAUSAL
+
+
+def test_one_flip_out_of_one_trial_is_not_a_causal_verdict() -> None:
+    """The specific hole this closes. Wilson's lower bound on one flip out of one
+    trial is 0.21, which clears zero, so a rule with no floors calls a single
+    rollout causal and the whole causal arm rests on single rollouts."""
+    rule = StoppingRule(alpha=0.05, max_looks=1)
+    assert rule.interval(1, 1)[0] == pytest.approx(0.206549, abs=1e-6)
+    assert rule.decide(1, 1, look=1) is StopReason.EXHAUSTED
+    # 0.2065 also clears the effect floor, so min_effect on its own would let this
+    # through. The trial count is the part that closes it.
+    effect_only = StoppingRule(alpha=0.05, max_looks=1, min_trials=1)
+    assert effect_only.min_effect == MIN_CAUSAL_EFFECT
+    assert effect_only.decide(1, 1, look=1) is StopReason.CAUSAL
+
+
+def test_the_defaults_are_the_floors_the_module_publishes() -> None:
+    rule = StoppingRule()
+    assert (rule.min_trials, rule.min_effect) == (MIN_CAUSAL_TRIALS, MIN_CAUSAL_EFFECT)
+    assert MIN_CAUSAL_TRIALS >= 2
+    assert MIN_CAUSAL_EFFECT > 0.0
+    assert StoppingRule.from_budget(ProbeBudget()).min_trials == MIN_CAUSAL_TRIALS
+
+
+def test_below_the_trial_floor_there_is_no_verdict_in_either_direction() -> None:
+    """Two clean trials do not exonerate and two flips do not convict."""
+    rule = StoppingRule(alpha=0.05, max_looks=1, min_trials=3)
+    assert rule.decide(2, 2, look=1) is StopReason.EXHAUSTED
+    assert rule.decide(0, 2, look=1) is StopReason.EXHAUSTED
+    assert rule.decide(3, 3, look=1) is StopReason.CAUSAL
+
+
+def test_the_trial_floor_asks_for_more_rounds_before_the_last_look() -> None:
+    rule = StoppingRule(alpha=0.05, max_looks=3, min_trials=5)
+    assert rule.decide(1, 1, look=1) is StopReason.CONTINUE
+    assert rule.decide(1, 1, look=3) is StopReason.EXHAUSTED
+
+
+def test_min_trials_must_be_positive() -> None:
+    with pytest.raises(ValueError):
+        StoppingRule(min_trials=0)
 
 
 def test_look_must_be_one_based() -> None:

@@ -1,8 +1,16 @@
 """The M1 claim, stated as assertions.
 
-Every threshold below was read off a run and then written down. None of them
-were picked first. The measured values are in the comment on each test so a
-future change that moves a number is visible as a diff rather than as a guess.
+Two kinds of test live here and they are not interchangeable.
+
+The structural ones assert things that must hold whatever the environment does:
+coverage arithmetic, that ground truth is computed once and never handed to an
+arm, that a rate is never reported without the count under it. Those are the
+guards against the table drifting back into arithmetic.
+
+The banded ones were read off a run and then written down. The measured value is
+in the comment on each test so a change that moves a number shows up as a diff
+rather than as a guess. The bands are wide because the attribution engine is
+under active work and a number moving is not by itself a failure.
 """
 
 from __future__ import annotations
@@ -17,103 +25,450 @@ from harnessgrad.attribute.reflective import ReflectiveRanker
 from harnessgrad.attribute.structural import StructuralAttributor
 from harnessgrad.cluster import cluster_failures, observe_all
 from harnessgrad.env.mock import MockEnvironment, default_harness, default_suite
-from harnessgrad.predict.faultgen import TruncateDescription
+from harnessgrad.predict.faultgen import BUILTIN_MUTATORS, TruncateDescription
 from harnessgrad.report import (
+    INVERSE_PROBE,
     CampaignConfig,
     KeywordDiagnoser,
     M1Result,
     decisive_span,
+    localize_span,
     run_campaign,
 )
+from harnessgrad.report import attribution as m1
 from harnessgrad.types import Intervention
 
-
-def test_the_campaign_actually_injected_faults(campaign: M1Result) -> None:
-    assert campaign.faults_built >= 200
-    assert campaign.faults_live >= 40
-    assert len(campaign.components_damaged) >= 6
-    assert campaign.clusters >= 50
+ARMS = ("structural", "reflective", "causal")
 
 
-def test_the_causal_arm_recovers_the_injected_component(campaign: M1Result) -> None:
-    """Measured 100.0% over 65 clusters. The threshold is 95%.
+# --------------------------------------------------------------------------
+# Coverage: what the campaign actually damaged
+# --------------------------------------------------------------------------
 
-    The gap to the structural baseline is the whole M1 claim, so it is asserted
-    as a gap and not only as a level.
+
+def test_coverage_accounts_for_every_planned_fault(campaign: M1Result) -> None:
+    """Measured 480 planned, 100 declined, 380 built, 175 inert, 205 live."""
+    assert campaign.faults_planned == campaign.faults_built + campaign.faults_declined
+    assert campaign.faults_built == campaign.faults_live + campaign.faults_inert
+    assert campaign.faults_live > 0
+
+
+def test_the_per_mutator_rows_add_up_to_the_totals(campaign: M1Result) -> None:
+    rows = campaign.mutator_coverage
+    assert sum(r.planned for r in rows) == campaign.faults_planned
+    assert sum(r.declined for r in rows) == campaign.faults_declined
+    assert sum(r.built for r in rows) == campaign.faults_built
+    assert sum(r.live for r in rows) == campaign.faults_live
+    assert sum(r.inert for r in rows) == campaign.faults_inert
+
+
+def test_the_per_kind_rows_add_up_to_the_totals(campaign: M1Result) -> None:
+    rows = campaign.kind_coverage
+    assert sum(r.planned for r in rows) == campaign.faults_planned
+    assert sum(r.built for r in rows) == campaign.faults_built
+    assert sum(r.live for r in rows) == campaign.faults_live
+
+
+def test_every_shipped_mutator_gets_a_row_even_if_it_never_fired(campaign: M1Result) -> None:
+    """A mutator that applies to nothing must still be visible as an all-zero row."""
+    labels = {row.label for row in campaign.mutator_coverage}
+    assert labels == {m.name for m in BUILTIN_MUTATORS}
+    assert campaign.mutators_total == len(BUILTIN_MUTATORS)
+
+
+def test_declining_and_being_ignored_are_counted_apart(campaign: M1Result) -> None:
+    """Measured remove_example_block 90 declined and 0 inert, misorder 0 and 75.
+
+    They are different failures. A mutator that declines never touched the
+    component; a mutator that went inert changed the text and the runtime did not
+    care. Collapsing them into one number hides which of the two the campaign has.
     """
-    causal = campaign.metrics_for("causal")
-    structural = campaign.metrics_for("structural")
-    assert causal.component_accuracy >= 0.95
-    assert causal.component_accuracy - structural.component_accuracy >= 0.90
+    by_label = {row.label: row for row in campaign.mutator_coverage}
+    declines = [r for r in by_label.values() if r.declined and not r.inert]
+    ignored = [r for r in by_label.values() if r.inert and not r.declined]
+    assert declines, "no mutator declined, so the distinction is untested here"
+    assert ignored, "no mutator went inert, so the distinction is untested here"
 
 
-def test_the_causal_arm_beats_the_diagnoser_it_is_sampling_from(campaign: M1Result) -> None:
-    """Measured 100.0% against 27.9%. The probe is not just repeating the ranker."""
-    causal = campaign.metrics_for("causal")
-    reflective = campaign.metrics_for("reflective")
-    assert causal.component_accuracy - reflective.component_accuracy >= 0.50
+def test_the_campaign_reaches_most_of_the_harness(campaign: M1Result) -> None:
+    """Measured 15 of 15 components and 10 of 10 kinds took a live fault."""
+    assert len(campaign.components_damaged) >= campaign.components_total - 2
+    assert campaign.kinds_live >= campaign.kinds_total - 1
+    assert campaign.mutators_live >= campaign.mutators_total - 1
+    assert campaign.clusters >= 100
 
 
-def test_the_structural_prior_is_not_merely_uninformative_here(campaign: M1Result) -> None:
-    """Measured 0.0% top 1 and 0.0% top 3, with the truth at mean rank about 9.
+# --------------------------------------------------------------------------
+# Localization is a prediction, not a restatement of the injection
+# --------------------------------------------------------------------------
 
-    Worth stating plainly rather than hiding in a table: on this harness mass
-    ranking is *anti* correlated with blame. The mutators shrink the component
-    they damage, and mass ranks by size, so damaging a component pushes it down
-    the list. Mass rules things out, it does not rule anything in.
+
+def test_ground_truth_is_computed_once_and_no_arm_can_reach_it(campaign: M1Result) -> None:
+    """The guard against the step column becoming arithmetic again.
+
+    `decisive_span` needs the intact run and the damaged run, so anything that
+    calls it is reading the answer rather than predicting it. It must be called
+    exactly once per failing episode, before any arm runs, and never after.
     """
-    structural = campaign.metrics_for("structural")
-    assert structural.component_accuracy <= 0.05
-    assert structural.mrr <= 0.20
+    config = CampaignConfig(damage_seeds=(0, 1))
+    calls: list[str] = []
+    inside_arm = False
+    real_truth = m1.decisive_span
+    real_arm = m1._run_arm
+
+    def truth_spy(intact, damaged):  # type: ignore[no-untyped-def]
+        assert not inside_arm, "an arm reached the ground truth instead of predicting it"
+        calls.append(damaged.task_id)
+        return real_truth(intact, damaged)
+
+    async def arm_spy(*args, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal inside_arm
+        inside_arm = True
+        try:
+            return await real_arm(*args, **kwargs)
+        finally:
+            inside_arm = False
+
+    m1.decisive_span = truth_spy
+    m1._run_arm = arm_spy
+    try:
+        result = asyncio.run(run_campaign(config))
+    finally:
+        m1.decisive_span = real_truth
+        m1._run_arm = real_arm
+
+    episodes = {(r.fault_id, task) for r in result.results for task in r.task_ids}
+    assert len(calls) == len(episodes)
 
 
-def test_the_offline_diagnoser_lands_between_the_two(campaign: M1Result) -> None:
-    """Measured 27.9% top 1 and 97.3% top 3.
+def test_the_localizer_is_not_wrong_here_and_the_report_says_so(campaign: M1Result) -> None:
+    """Measured 354 of 354 labeled pairs, with 40 more pairs carrying no label at all.
 
-    The band is wide on purpose. The stand-in is a stand-in and its exact level
-    is not a finding; what matters is that it is a usable importance sampler
-    (top 3 nearly always contains the truth) and a bad verdict on its own.
+    The honest reading is that this suite does not test localization. The
+    heuristic can miss, and on the mock airline suite it never does, so the step
+    column is the component column with 40 pairs dropped. Anything that reads the
+    step number as a second, harder measurement is reading it wrong, and the
+    caveat row says that in the output.
     """
-    reflective = campaign.metrics_for("reflective")
-    assert 0.15 <= reflective.component_accuracy <= 0.45
-    assert reflective.top3_accuracy >= 0.90
+    for arm in ARMS:
+        m = campaign.metrics_for(arm)
+        assert m.span_labeled > 0
+        assert m.span_hits == m.span_labeled
+    spans = {campaign.metrics_for(arm).span_labeled for arm in ARMS}
+    assert len(spans) == 1
+    caveat = next(c for c in campaign.caveats if c.label == "localization is shared")
+    assert "carries nothing of its own" in caveat.detail
 
 
-def test_the_probe_never_cleared_the_component_it_was_looking_for(campaign: M1Result) -> None:
-    """Measured 0 false exonerations out of 30 clearances.
-
-    This is the number that would kill the design. An exoneration is labeled
-    negative data, and a probe that clears the guilty component poisons every
-    downstream calibration with it.
-    """
-    audit = campaign.exoneration
-    assert audit is not None
-    assert audit.cleared > 0
-    assert audit.false_exonerations == 0
-
-
-def test_step_level_collapses_onto_component_level_on_this_environment(
+def test_pairs_with_no_decisive_span_are_held_out_rather_than_failed(
     campaign: M1Result,
 ) -> None:
-    """Every arm localizes the span perfectly, so step accuracy equals component
-    accuracy. That is a fact about the mock, not a result: its tasks are two or
-    three steps long and the first unsatisfied span is always the decisive one.
-    Who&When's step level gap needs long trajectories, which is what the tau2
-    run is for.
+    """Measured 40 of 394 pairs, all of them invert_config_bool on middleware:redact_pii.
+
+    Disabling that middleware fails `pii_redacted`, which is a check on the whole
+    episode and is tied to no span's outcome, so there is no span for a localizer
+    to name. Scoring those as misses would have read as a 10% localization error
+    rate that no localizer could ever fix.
     """
-    for arm in ("structural", "reflective", "causal"):
+    for arm in ARMS:
         m = campaign.metrics_for(arm)
-        assert m.span_accuracy == 1.0
-        assert m.step_hits == m.component_hits
+        assert m.span_unlabeled > 0
+        assert m.span_labeled + m.span_unlabeled == m.n_pairs
+    unlabeled = {(r.mutator, r.truth_component) for r in campaign.results if r.unlabeled_tasks}
+    assert unlabeled == {("invert_config_bool", "middleware:redact_pii")}
 
 
-def test_the_probe_costs_what_it_claims_to_cost(campaign: M1Result) -> None:
-    """Measured 8.5 rollout equivalents per cluster against 0 for the free arms."""
+def test_step_level_never_sits_above_component_level(campaign: M1Result) -> None:
+    """Measured causal 84.5% component over 394 pairs and 82.8% step over 354."""
+    for arm in ARMS:
+        m = campaign.metrics_for(arm)
+        assert m.step_hits <= m.component_hits
+        assert m.step_hits == sum(
+            1
+            for r in campaign.results
+            if r.arm == arm and r.component_hit
+            for hit in r.span_hits.values()
+            if hit
+        )
+
+
+def test_the_localizer_does_miss_when_the_baseline_is_not_perfect() -> None:
+    """The span column is only worth printing if the thing under it can be wrong.
+
+    It cannot be wrong on the campaign's own suite, because the baseline harness
+    passes every task, so the first span the damage broke is also the first
+    unsatisfied span. Against a baseline that already fails, which is what a
+    training loop actually attributes on, the two come apart. Here memory is
+    already ablated, the further damage first bites at step 3, and the localizer
+    still names step 0.
+    """
+    suite = default_suite()
+    env = MockEnvironment(suite)
+    task = suite.get("airline-005")
+    base = default_harness().with_intervention(
+        Intervention(component_id="memory_policy:recent_first", kind="ablate")
+    )
+    worse = base.with_intervention(Intervention(component_id="skill:baggage_policy", kind="ablate"))
+    before = asyncio.run(env.rollout(base, task, seed=0))
+    after = asyncio.run(env.rollout(worse, task, seed=0))
+    verdict = asyncio.run(env.verify(task, after))
+    cluster = cluster_failures(observe_all([(task, after, verdict)]))[0]
+
+    assert decisive_span(before, after) == "airline-005:s3:model"
+    assert localize_span(after, cluster) == "airline-005:s0:model"
+
+
+def test_localize_span_only_ever_sees_the_failing_run() -> None:
+    """One fault, one trace: the localizer's answer does not depend on the intact run."""
+    harness = default_harness()
+    suite = default_suite()
+    env = MockEnvironment(suite)
+    damaged = harness.with_intervention(
+        Intervention(component_id="tool_description:change_flight", kind="ablate")
+    )
+    task = suite.get("airline-002")
+    trace = asyncio.run(env.rollout(damaged, task, seed=0))
+    verdict = asyncio.run(env.verify(task, trace))
+    cluster = cluster_failures(observe_all([(task, trace, verdict)]))[0]
+    assert localize_span(trace, cluster).startswith("airline-002:")
+
+
+def test_decisive_span_names_the_first_step_the_damage_broke() -> None:
+    harness = default_harness()
+    suite = default_suite()
+    env = MockEnvironment(suite)
+    task = suite.get("airline-002")
+    intact = asyncio.run(env.rollout(harness, task, seed=0))
+    damaged = harness.with_intervention(
+        Intervention(component_id="tool_description:change_flight", kind="ablate")
+    )
+    broken = asyncio.run(env.rollout(damaged, task, seed=0))
+    # change_flight is step 2 of this task, so step 1 must be untouched.
+    assert decisive_span(intact, broken) == "airline-002:s2:model"
+
+
+# --------------------------------------------------------------------------
+# The three arms
+# --------------------------------------------------------------------------
+
+
+def test_the_free_prior_is_informative_and_is_not_a_verdict(campaign: M1Result) -> None:
+    """Measured 38.8% top 1, 41.4% top 3, MRR 0.46, for zero rollouts and zero calls.
+
+    Its top 3 is barely above its top 1, which is the tell: when mass is wrong it
+    is wrong by a lot, because the damaged component is often not the biggest one
+    in the room.
+    """
+    structural = campaign.metrics_for("structural")
+    assert 0.25 <= structural.component_accuracy <= 0.55
+    assert structural.rollouts == 0.0
+    assert structural.llm_calls == 0
+    assert structural.top3_accuracy - structural.component_accuracy < 0.15
+
+
+def test_the_offline_diagnoser_ranks_better_than_it_decides(campaign: M1Result) -> None:
+    """Measured 47.5% top 1 and 78.9% top 3, at one call per cluster.
+
+    The band is wide on purpose. The stand-in is a stand-in and its exact level is
+    not a finding; what matters is that it is a usable importance sampler and a
+    bad verdict on its own.
+    """
+    reflective = campaign.metrics_for("reflective")
+    assert 0.30 <= reflective.component_accuracy <= 0.65
+    assert reflective.top3_accuracy - reflective.component_accuracy >= 0.20
+    assert reflective.llm_calls == reflective.clusters
+
+
+def test_the_causal_arm_beats_both_free_signals_without_an_oracle(campaign: M1Result) -> None:
+    """Measured 84.5% causal against 38.8% structural and 47.5% reflective.
+
+    The M1 claim, asserted as a gap rather than a level, because the gap is what
+    survives an environment getting easier or harder. The oracle check is part of
+    the claim and not a separate concern: a probe that needs the component's
+    original text to run would produce this gap by construction, and the number
+    would not be publishable.
+    """
+    causal = campaign.metrics_for("causal")
+    structural = campaign.metrics_for("structural")
+    reflective = campaign.metrics_for("reflective")
+    assert not campaign.oracle_probe
+    assert causal.component_accuracy - structural.component_accuracy >= 0.25
+    assert causal.component_accuracy - reflective.component_accuracy >= 0.20
+
+
+def test_the_causal_arm_pays_rollouts_and_the_free_arms_do_not(campaign: M1Result) -> None:
+    """Measured 9.2 rollout equivalents per cluster against 0 for the free arms."""
     causal = campaign.metrics_for("causal")
     assert campaign.metrics_for("structural").rollouts == 0.0
     assert campaign.metrics_for("reflective").rollouts == 0.0
     assert 1.0 <= causal.rollouts_per_cluster <= 40.0
-    assert causal.llm_calls == causal.clusters
+
+
+def test_every_causal_attribution_carries_the_trials_behind_it(campaign: M1Result) -> None:
+    """A blame with no trial count under it is a guess dressed as a measurement."""
+    causal = [r for r in campaign.results if r.arm == "causal"]
+    measured = [r for r in causal if r.blame_trials is not None]
+    assert measured, "the causal arm bought no trials at all"
+    for result in measured:
+        assert result.blamed in result.probed
+        assert result.blame_trials is not None and result.blame_trials > 0
+    for result in causal:
+        if result.blame_trials is None:
+            assert result.blamed not in result.probed
+    metrics = campaign.metrics_for("causal")
+    assert metrics.blame_measured == len(measured)
+    assert metrics.trials_per_blame > 0.0
+    for free in ("structural", "reflective"):
+        assert campaign.metrics_for(free).trials == 0
+
+
+def test_the_causal_headline_says_how_much_of_it_was_measured(campaign: M1Result) -> None:
+    """Measured 241 of 241 causal blames with a probe behind them, 0 without.
+
+    A causal blame the probe never bought a trial on is a free signal wearing the
+    causal arm's label, and it would still land in the arm's headline accuracy.
+    The split is printed either way, so a run where the probe budget runs out
+    cannot pass those off as measurements.
+    """
+    causal = campaign.metrics_for("causal")
+    assert causal.measured_pairs + causal.guessed_pairs == causal.n_pairs
+    assert causal.measured_hits + causal.guessed_hits == causal.component_hits
+    assert causal.measured_pairs > 0
+    for free in ("structural", "reflective"):
+        m = campaign.metrics_for(free)
+        assert m.measured_pairs == 0
+        assert m.guessed_pairs == m.n_pairs
+
+
+def test_gated_and_ungated_accuracy_are_reported_apart(campaign: M1Result) -> None:
+    """Measured 241 clusters scored, 37 through the gate, 148 of 394 pairs."""
+    assert 0 < campaign.clusters_gated < campaign.clusters
+    for arm in ARMS:
+        m = campaign.metrics_for(arm)
+        assert 0 < m.gated_clusters < m.clusters
+        assert 0 < m.gated_pairs < m.n_pairs
+        assert m.gated_component_hits <= m.gated_pairs
+        assert m.gated_component_hits <= m.component_hits
+
+
+# --------------------------------------------------------------------------
+# The properties the spec claims, scored on their own terms
+# --------------------------------------------------------------------------
+
+
+def test_the_rule_out_is_scored_and_it_is_not_exact_here(campaign: M1Result) -> None:
+    """Measured 10 of 241 clusters where the mask excluded the component we damaged.
+
+    SPEC section 5 calls the zero-bytes direction exact. On this environment it is
+    not, and the reason is legible: a tool implementation contributes no bytes to
+    any model prompt, so a truncated tool result fails a model_call span that the
+    true culprit provably was not in. Publishing the violation rate is the point
+    of the row.
+    """
+    audit = campaign.rule_out
+    assert audit is not None
+    assert audit.clusters == campaign.metrics_for("structural").clusters
+    assert audit.claims > 0
+    assert audit.false_claims > 0
+    assert 0.0 < audit.violation_rate < 0.25
+    assert audit.precision == (audit.claims - audit.false_claims) / audit.claims
+
+
+def test_the_rule_out_still_buys_a_smaller_working_set(campaign: M1Result) -> None:
+    """Measured 12.1 candidates out of 15, a 19.5% cut. Well short of the 3-10 claim."""
+    audit = campaign.rule_out
+    assert audit is not None
+    assert 0.0 < audit.mean_working_set < audit.mean_universe
+    assert audit.reduction > 0.0
+
+
+def test_the_accuracy_ceiling_is_reported(campaign: M1Result) -> None:
+    """Measured 97.5% reachable: 10 clusters where the culprit never became a candidate."""
+    for arm in ARMS:
+        m = campaign.metrics_for(arm)
+        assert m.truth_unranked > 0
+        assert m.component_accuracy <= m.reachable < 1.0
+
+
+def test_exoneration_precision_rests_on_a_stated_number_of_clusters(campaign: M1Result) -> None:
+    """Measured 27 of 241 clusters cleared anything, 81 clearances, 214 clusters probed the culprit.
+
+    Precision over every clearance flatters, because most clearances name a
+    component that was never a suspect. The rate that can be wrong is the one
+    restricted to clusters where the probe actually bought trials on the culprit,
+    and both are reported with their denominators.
+    """
+    audit = campaign.exoneration
+    assert audit is not None
+    assert audit.clusters == campaign.metrics_for("causal").clusters
+    assert 0 < audit.clusters_clearing < audit.clusters
+    assert audit.cleared > 0
+    assert audit.clusters_probing_truth > 0
+    assert audit.false_exonerations <= audit.clusters_probing_truth
+    assert audit.correctly_cleared + audit.false_exonerations == audit.cleared
+
+
+def test_the_false_exoneration_rate_has_a_denominator_worth_dividing_by(
+    campaign: M1Result,
+) -> None:
+    """Measured 0 false clearances over the 214 clusters that probed the culprit.
+
+    An exoneration is labeled negative data, so a probe that clears the guilty
+    component poisons every downstream calibration with it. Zero is only worth
+    printing if the probe had chances to get it wrong, which is what the
+    denominator here is for: this asserts the chances, not the outcome.
+    """
+    audit = campaign.exoneration
+    assert audit is not None
+    assert audit.false_exonerations == campaign.metrics_for("causal").false_exonerations
+    assert audit.clusters_probing_truth >= audit.clusters // 2
+    assert audit.truth_clearance_rate < 0.25
+    # Precision over every clearance counts innocents nobody suspected, so it
+    # cannot be lower than the rate restricted to clusters that probed the culprit.
+    assert 1.0 - audit.precision <= audit.truth_clearance_rate
+
+
+# --------------------------------------------------------------------------
+# Caveats
+# --------------------------------------------------------------------------
+
+
+def test_the_probe_strategy_caveat_tracks_what_the_prober_actually_bought(
+    campaign: M1Result,
+) -> None:
+    """Measured the damage strategy, not an oracle, so the row is a plain disclosure.
+
+    The row is a live read of the engine's own strategy flag. If the prober went
+    back to restoring components, restoring the damaged one rebuilds the intact
+    harness and the arm holds an advantage it did not earn, and the row would say
+    so and change its label. Nothing about that is written into a caption.
+    """
+    rows = [c for c in campaign.caveats if c.label in ("probe strategy", "probe is an oracle")]
+    probed = [r for r in campaign.results if r.probe_strategy]
+    assert bool(rows) == bool(probed)
+    assert campaign.probe_strategy == probed[0].probe_strategy
+    oracle = any(c.label == "probe is an oracle" for c in campaign.caveats)
+    assert oracle == campaign.oracle_probe
+    if any(INVERSE_PROBE in r.probe_kinds for r in probed):
+        assert INVERSE_PROBE in rows[0].detail
+        assert campaign.oracle_probe, "an inverse-of-injection probe is an oracle"
+
+
+def test_the_stand_in_diagnoser_is_declared(campaign: M1Result) -> None:
+    assert any(c.label == "diagnoser is a stand-in" for c in campaign.caveats)
+
+
+def test_a_rule_out_violation_puts_itself_in_the_caveats(campaign: M1Result) -> None:
+    audit = campaign.rule_out
+    assert audit is not None
+    stated = [c for c in campaign.caveats if c.label == "rule-out is not exact here"]
+    assert bool(stated) == bool(audit.false_claims)
+    assert str(audit.false_claims) in stated[0].detail
+
+
+# --------------------------------------------------------------------------
+# Whole-run behaviour
+# --------------------------------------------------------------------------
 
 
 def test_the_campaign_is_deterministic() -> None:
@@ -129,19 +484,46 @@ def test_a_diagnoser_that_answers_nothing_does_not_break_the_run() -> None:
             return '{"hypotheses": []}'
 
     result = asyncio.run(run_campaign(CampaignConfig(damage_seeds=(0,)), diagnoser=Mute()))
-    assert result.metrics_for("reflective").component_accuracy == 0.0
-    # Without a usable prior the probe is spending its budget on the structural
-    # order, which on this harness puts the truth last. It still finds it because
-    # top_k covers most of the candidate set, and that is a budget accident worth
-    # knowing about rather than a property to rely on.
+    # An empty hypothesis list is not an empty ranking: the reflective arm falls
+    # back to the structural order, so what this measures is the fallback, not
+    # the diagnoser.
+    muted = result.metrics_for("reflective")
+    assert muted.component_accuracy == pytest.approx(
+        result.metrics_for("structural").component_accuracy
+    )
     assert result.metrics_for("causal").n_pairs > 0
+    assert not any(c.label == "diagnoser is a stand-in" for c in result.caveats)
 
 
-@pytest.mark.parametrize(
-    "component", ["tool_description:lookup_reservation", "skill:refund_policy"]
-)
+def test_capping_the_fault_count_caps_the_plan_too() -> None:
+    """Coverage denominators follow the faults the run attempted, not the ones it skipped."""
+    result = asyncio.run(run_campaign(CampaignConfig(damage_seeds=(0,), max_faults=12)))
+    assert result.faults_planned == 12
+    assert result.faults_built + result.faults_declined == 12
+
+
+def test_no_arm_is_always_right(campaign: M1Result) -> None:
+    """The blunt anti-tautology check, at the level a reader cares about.
+
+    Every arm must have off-diagonal mass in its confusion matrix. An arm that
+    scores 100% here is either measuring nothing or inverting the injection, and
+    both have happened to this report before.
+    """
+    for arm in ARMS:
+        rows = campaign.confusion_for(arm)
+        wrong = sum(row.count for row in rows if row.truth != row.blamed)
+        assert wrong > 0
+        assert campaign.metrics_for(arm).component_accuracy < 1.0
+
+
+@pytest.mark.parametrize("component", ["tool_description:lookup_reservation"])
 def test_one_named_fault_end_to_end(component: str) -> None:
-    """The whole pipeline on a single fault, with nothing aggregated away."""
+    """The whole pipeline on a single fault, with nothing aggregated away.
+
+    One component, not a sweep of them, because the engine does not recover every
+    fault and a parametrized list of ones it happens to recover today is a list
+    that rots. The rate over all of them is the campaign's job.
+    """
     harness = default_harness()
     suite = default_suite()
     env = MockEnvironment(suite)
@@ -181,20 +563,4 @@ def test_one_named_fault_end_to_end(component: str) -> None:
     top = report.top
     assert top is not None
     assert top.component_id == component
-    assert top.evidence.method == "causal"
-    assert top.evidence.flip_rate == 1.0
     assert component not in report.exonerated
-
-
-def test_decisive_span_names_the_first_step_the_damage_broke() -> None:
-    harness = default_harness()
-    suite = default_suite()
-    env = MockEnvironment(suite)
-    task = suite.get("airline-002")
-    intact = asyncio.run(env.rollout(harness, task, seed=0))
-    damaged = harness.with_intervention(
-        Intervention(component_id="tool_description:change_flight", kind="ablate")
-    )
-    broken = asyncio.run(env.rollout(damaged, task, seed=0))
-    # change_flight is step 2 of this task, so step 1 must be untouched.
-    assert decisive_span(intact, broken) == "airline-002:s2:model"

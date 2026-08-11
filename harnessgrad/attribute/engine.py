@@ -1,18 +1,34 @@
-"""Fuses the three signals and emits what the loop is allowed to act on."""
+"""Fuses the three signals and emits what the loop is allowed to act on.
+
+Two probe strategies ship. `DamageProbe` is the default and it is the one the M1
+number is allowed to rest on: it ablates a candidate on the reference harness and
+asks whether that alone reproduces the failure, which is answerable without
+knowing the answer. `RestoreProbe` puts the candidate's previous text back, which
+is a real thing to try in a training loop and an oracle in a fault campaign,
+because the campaign built the fault by replacing that same text.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from harnessgrad.attribute.probe import CounterfactualProber, ProbeCampaign
+from harnessgrad.attribute.probe import (
+    CounterfactualProber,
+    ProbeCampaign,
+    ProbeObjective,
+    SpanOutcome,
+    TaskOutcome,
+    reference_harness,
+)
 from harnessgrad.attribute.reflective import ReflectiveRanker
 from harnessgrad.attribute.stats import StopReason
 from harnessgrad.attribute.structural import StructuralAttributor
+from harnessgrad.cluster.consensus import consensus_gate, emit_gradient
 from harnessgrad.types import (
-    MIN_CLUSTER_SUPPORT,
     Attribution,
     AttributionEvidence,
     AttributionMethod,
@@ -25,7 +41,14 @@ from harnessgrad.types import (
     Verdict,
 )
 
-__all__ = ["AttributionEngine", "AttributionReport", "EngineWeights"]
+__all__ = [
+    "AttributionEngine",
+    "AttributionReport",
+    "DamageProbe",
+    "EngineWeights",
+    "ProbeStrategy",
+    "RestoreProbe",
+]
 
 
 @dataclass(frozen=True)
@@ -51,14 +74,28 @@ class EngineWeights:
 
 
 class AttributionReport(BaseModel):
-    """One cluster's answer, including what it cost and which method produced it."""
+    """One cluster's answer, including what it cost and which probe produced it.
+
+    `cleared` and `exonerated` are not the same list. Cleared is every component
+    whose campaign ended in a clearance. Exonerated is the spec's narrower one,
+    the components the diagnoser blamed and the probe then took back, which is
+    the pair that labels a negative for the ranker. Exonerated is always a subset
+    of cleared, and with no diagnoser in the loop it is empty.
+
+    What a clearance means depends on the strategy, and under `DamageProbe` it is
+    weaker than innocence: ablating a component did not reproduce this failure,
+    which does not rule out that some subtler damage to it did.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     cluster_id: str
     method: AttributionMethod
+    probe_strategy: str = ""
+    oracle_probe: bool = False
     attributions: list[Attribution] = Field(default_factory=list)
     exonerated: list[str] = Field(default_factory=list)
+    cleared: list[str] = Field(default_factory=list)
     gradients: list[Gradient] = Field(default_factory=list)
     ruled_out: list[str] = Field(default_factory=list)
     absent: list[str] = Field(default_factory=list)
@@ -70,18 +107,106 @@ class AttributionReport(BaseModel):
         return self.attributions[0] if self.attributions else None
 
 
-def _restore(component_id: str) -> Intervention:
-    return Intervention(component_id=component_id, kind="restore")
+@runtime_checkable
+class ProbeStrategy(Protocol):
+    """Which world a probe damages, what it does to it, and what a flip means.
+
+    `oracle` is the honesty flag. A strategy that needs a component's pristine
+    text to run is measuring against the answer key, so it is an upper bound on
+    what the engine could do and not a result the engine earned. It is carried on
+    every report so a caller cannot lose track of which one produced a number.
+    """
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def oracle(self) -> bool: ...
+
+    @property
+    def primes_baselines(self) -> bool: ...
+
+    def prober_for(self, prober: CounterfactualProber) -> CounterfactualProber: ...
+
+    def intervention(self, component_id: str) -> Intervention: ...
+
+    def objective(self, slices: Sequence[TraceSlice]) -> ProbeObjective: ...
+
+
+@dataclass(frozen=True)
+class DamageProbe:
+    """Ablate the candidate on the reference harness and see whether that alone
+    reproduces the step this cluster failed at.
+
+    Ablating a candidate in the harness as given cannot flip a task that already
+    fails, so the baseline has to be the harness where the task still passes. And
+    pass/fail is too coarse there, because damaging almost any component fails
+    almost any task; the span the failure was localized to is the question
+    actually being asked.
+
+    Where it is wrong, and it is: deleting a component is coarser than the damage
+    that was injected, so a component whose subtle fault ablation cannot
+    reproduce loses to whichever component's ablation can. That is a real answer
+    to a real question and it is sometimes the wrong component.
+    """
+
+    @property
+    def name(self) -> str:
+        return "damage"
+
+    @property
+    def oracle(self) -> bool:
+        return False
+
+    @property
+    def primes_baselines(self) -> bool:
+        return False
+
+    def prober_for(self, prober: CounterfactualProber) -> CounterfactualProber:
+        return prober.against(reference_harness(prober.harness))
+
+    def intervention(self, component_id: str) -> Intervention:
+        return Intervention(component_id=component_id, kind="ablate")
+
+    def objective(self, slices: Sequence[TraceSlice]) -> ProbeObjective:
+        return SpanOutcome({sl.task_id: sl.focus_span_id for sl in slices})
+
+
+@dataclass(frozen=True)
+class RestoreProbe:
+    """Repair the candidate in the harness as given and see whether the task passes.
+
+    Legitimate in a training loop, where the previous version of the component
+    genuinely exists and "put it back" is a real thing to try. It is still an
+    oracle for a fault campaign, because the campaign built the damage by
+    replacing that same text, so restoring the damaged component reconstructs the
+    harness that was known to work. Report it as a ceiling, never as the result.
+    """
+
+    @property
+    def name(self) -> str:
+        return "restore"
+
+    @property
+    def oracle(self) -> bool:
+        return True
+
+    @property
+    def primes_baselines(self) -> bool:
+        return True
+
+    def prober_for(self, prober: CounterfactualProber) -> CounterfactualProber:
+        return prober
+
+    def intervention(self, component_id: str) -> Intervention:
+        return Intervention(component_id=component_id, kind="restore")
+
+    def objective(self, slices: Sequence[TraceSlice]) -> ProbeObjective:
+        return TaskOutcome()
 
 
 class AttributionEngine:
-    """Structural prior, then one diagnoser call, then probes, in that order.
-
-    The default intervention is restore rather than ablate, because a cluster is
-    a set of failures: ablating a component of a task that already fails cannot
-    flip anything, and repair is the direction that carries signal. Pass
-    `intervention_for` to probe by damage instead.
-    """
+    """Structural prior, then one diagnoser call, then probes, in that order."""
 
     def __init__(
         self,
@@ -91,16 +216,16 @@ class AttributionEngine:
         *,
         top_k: int = 4,
         weights: EngineWeights | None = None,
-        intervention_for: Callable[[str], Intervention] = _restore,
-        prime_baselines: bool = True,
+        strategy: ProbeStrategy | None = None,
+        max_waves: int = 3,
     ) -> None:
         self.structural = structural or StructuralAttributor()
         self.ranker = ranker
         self.prober = prober
         self.top_k = top_k
         self.weights = weights or EngineWeights()
-        self.intervention_for = intervention_for
-        self.prime_baselines = prime_baselines
+        self.strategy: ProbeStrategy = strategy or DamageProbe()
+        self.max_waves = max(1, max_waves)
 
     async def attribute(
         self,
@@ -128,16 +253,22 @@ class AttributionEngine:
         rationale = {a.component_id: a.evidence.rationale for a in reflective_attrs}
 
         prior = self._priors(candidates, struct_score, confidence, absent)
-        await self._prime(traces, verdicts)
-        campaigns = await self._probe(cluster, prior)
+        prober = self.strategy.prober_for(self.prober) if self.prober is not None else None
+        if prober is not None and self.strategy.primes_baselines:
+            await self._prime(prober, traces, verdicts)
+        campaigns = await self._probe(prober, cluster, slices, prior)
         measured = {c.intervention.component_id: c for c in campaigns}
 
         attributions = self._fuse(
             cluster, candidates, prior, struct_bytes, confidence, rationale, siblings, measured
         )
-        exonerated = sorted(
+        cleared = sorted(
             cid for cid, camp in measured.items() if camp.decision == StopReason.CLEARED
         )
+        # The spec's exonerated list is the diagnoser's blame that the probe took
+        # back, because that is the pair that labels a negative for the ranker.
+        # Everything the probe cleared is on `cleared`, whoever named it.
+        exonerated = [cid for cid in cleared if cid in confidence]
         gradients = self._gradients(cluster, attributions, measured, exonerated)
 
         method = AttributionMethod.STRUCTURAL
@@ -147,14 +278,17 @@ class AttributionEngine:
             method = AttributionMethod.CAUSAL
 
         spent = 0.0
-        if self.prober is not None:
-            spent = self.prober.rollouts_spent + self.prober.baselines.rollouts_spent
+        if prober is not None:
+            spent = prober.rollouts_spent + prober.baselines.rollouts_spent
 
         return AttributionReport(
             cluster_id=cluster.id,
             method=method,
+            probe_strategy=self.strategy.name if prober is not None else "",
+            oracle_probe=self.strategy.oracle if prober is not None else False,
             attributions=attributions,
             exonerated=exonerated,
+            cleared=cleared,
             gradients=gradients,
             ruled_out=ruled_out,
             absent=absent,
@@ -187,21 +321,24 @@ class AttributionEngine:
             )
         return out
 
-    async def _prime(self, traces: Sequence[Trace], verdicts: Mapping[str, Verdict] | None) -> None:
+    async def _prime(
+        self,
+        prober: CounterfactualProber,
+        traces: Sequence[Trace],
+        verdicts: Mapping[str, Verdict] | None,
+    ) -> None:
         """The rollouts that produced the cluster are already paid for. Reuse them.
 
-        This assumes the traces came from the harness the prober holds, which is
-        true of the round that produced the cluster and is the only case where
-        priming is sound.
+        Only sound when the strategy probes the harness those traces came from,
+        which is why the strategy decides and this method does not. A strategy
+        that damages a reference harness has to pay for its own baselines.
         """
-        if self.prober is None or not self.prime_baselines:
-            return
-        store = self.prober.baselines
+        store = prober.baselines
         for trace in traces:
             verdict = (verdicts or {}).get(trace.trace_id)
             if verdict is None:
-                task = self.prober.suite.get(trace.task_id)
-                verdict = await self.prober.env.verify(task, trace)
+                task = prober.suite.get(trace.task_id)
+                verdict = await prober.env.verify(task, trace)
             store.prime(trace, verdict)
 
     def _priors(
@@ -222,15 +359,39 @@ class AttributionEngine:
         return prior
 
     async def _probe(
-        self, cluster: FailureCluster, prior: Mapping[str, float]
+        self,
+        prober: CounterfactualProber | None,
+        cluster: FailureCluster,
+        slices: Sequence[TraceSlice],
+        prior: Mapping[str, float],
     ) -> list[ProbeCampaign]:
-        """Pick by prior, then run cheapest divergence first so a cut budget still answers."""
-        if self.prober is None or not prior:
+        """Probe down the prior in waves of top_k, stopping as soon as one wave lands.
+
+        The prior says where to spend first, not who the suspects are. A wave that
+        reproduces nothing has ruled its candidates out and left the question open,
+        and continuing down the list is a better use of the next rollout than
+        handing the prior's own ordering back as if it were a measurement. The
+        budget is what actually stops this, which is the point of having one.
+        """
+        if prober is None or not prior:
             return []
-        selected = sorted(prior.items(), key=lambda kv: (-kv[1], kv[0]))[: self.top_k]
-        interventions = [self.intervention_for(cid) for cid, _ in selected]
+        ordered = sorted(prior.items(), key=lambda kv: (-kv[1], kv[0]))
         task_ids = sorted(set(cluster.task_ids))
-        return await self.prober.probe_many(interventions, task_ids)
+        objective = self.strategy.objective(slices)
+        campaigns: list[ProbeCampaign] = []
+        for wave in range(self.max_waves):
+            batch = ordered[wave * self.top_k : (wave + 1) * self.top_k]
+            if not batch:
+                break
+            bought = await prober.probe_many(
+                [self.strategy.intervention(cid) for cid, _ in batch],
+                task_ids,
+                objective=objective,
+            )
+            campaigns.extend(bought)
+            if len(bought) < len(batch) or any(c.flip_rate > 0.0 for c in bought):
+                break
+        return campaigns
 
     def _fuse(
         self,
@@ -243,27 +404,31 @@ class AttributionEngine:
         siblings: Sequence[str],
         measured: Mapping[str, ProbeCampaign],
     ) -> list[Attribution]:
-        rows: list[tuple[float, int, str, AttributionEvidence]] = []
+        rows: list[tuple[float, int, float, str, AttributionEvidence]] = []
         for cid in set(candidates) | set(measured):
             camp = measured.get(cid)
             if camp is not None:
-                score = camp.flip_rate
+                # Interventions that flipped the same number of trials are the same
+                # measurement, so the free signals break the tie. That is the whole
+                # job of an importance sampler, and it is why two components that
+                # both reproduce a failure do not get ordered by their names.
                 evidence = AttributionEvidence(
                     method=AttributionMethod.CAUSAL,
                     provenance_bytes=struct_bytes.get(cid, 0),
                     sibling_components=list(siblings),
                     rationale=(
-                        f"{camp.decision.value} after {camp.n_trials} trials on "
-                        f"{camp.intervention.kind}"
+                        f"{camp.decision.value} at flip rate {camp.flip_rate:.2f} over "
+                        f"{camp.n_trials} trials of {camp.intervention.kind} "
+                        f"scored on {camp.objective}"
                     ),
                     confidence=confidence.get(cid),
                     flip_rate=camp.flip_rate,
                     ci_low=camp.ci_low,
                     ci_high=camp.ci_high,
-                    n_probes=len(camp.results),
+                    n_probes=camp.n_trials,
                     n_seeds=camp.n_seeds,
                 )
-                rows.append((score, 0, cid, evidence))
+                rows.append((camp.flip_rate, 0, prior.get(cid, 0.0), cid, evidence))
                 continue
             method = (
                 AttributionMethod.REFLECTIVE if cid in confidence else AttributionMethod.STRUCTURAL
@@ -276,14 +441,14 @@ class AttributionEngine:
                 confidence=confidence.get(cid),
             )
             scaled = prior.get(cid, 0.0) * self.weights.unmeasured_ceiling
-            rows.append((scaled, 1, cid, evidence))
+            rows.append((scaled, 1, prior.get(cid, 0.0), cid, evidence))
 
-        rows.sort(key=lambda r: (-r[0], r[1], r[2]))
+        rows.sort(key=lambda r: (-r[0], r[1], -r[2], r[3]))
         return [
             Attribution(
                 cluster_id=cluster.id, component_id=cid, score=score, rank=i, evidence=evidence
             )
-            for i, (score, _, cid, evidence) in enumerate(rows, start=1)
+            for i, (score, _, _, cid, evidence) in enumerate(rows, start=1)
         ]
 
     def _gradients(
@@ -293,26 +458,33 @@ class AttributionEngine:
         measured: Mapping[str, ProbeCampaign],
         exonerated: Sequence[str],
     ) -> list[Gradient]:
-        """Only measured components, only where the interval clears zero and support holds."""
+        """Only measured components, only where the campaign returned a causal verdict.
+
+        The support that has to clear the gate is the tasks that actually flipped,
+        not the tasks the cluster happens to contain, so the cluster is narrowed to
+        those before it is gated. Construction goes through `emit_gradient`, which
+        reads the support off the gated cluster and gives the caller no way to
+        supply its own.
+        """
         out: list[Gradient] = []
         by_id = {a.component_id: a for a in attributions}
         for cid, camp in sorted(measured.items()):
             if camp.decision != StopReason.CAUSAL:
                 continue
-            support = sorted(set(camp.flipped_task_ids))
-            if len(support) < MIN_CLUSTER_SUPPORT:
+            flipped = sorted(set(camp.flipped_task_ids))
+            narrowed = cluster.model_copy(update={"task_ids": flipped})
+            admitted = consensus_gate([narrowed]).admitted
+            if not admitted:
                 continue
             out.append(
-                Gradient(
-                    cluster_id=cluster.id,
-                    code=cluster.code,
+                emit_gradient(
+                    admitted[0],
                     component_id=cid,
                     credit=camp.flip_rate,
                     ci_low=camp.ci_low,
                     ci_high=camp.ci_high,
-                    support=support,
                     evidence=by_id[cid].evidence,
-                    exonerated=list(exonerated),
+                    exonerated=exonerated,
                 )
             )
         out.sort(key=lambda g: (-g.credit, g.component_id))

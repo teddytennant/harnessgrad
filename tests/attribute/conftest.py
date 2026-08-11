@@ -8,10 +8,14 @@ from dataclasses import dataclass, field
 
 import pytest
 
+from harnessgrad.cluster import cluster_failures, observe_all
 from harnessgrad.env.mock import MockEnvironment, MockHarness, default_harness, default_suite
+from harnessgrad.predict.faultgen import BUILTIN_MUTATORS
+from harnessgrad.trace.render import UNATTRIBUTED_ID
 from harnessgrad.types import (
     ClusterSignature,
     ComponentKind,
+    ContextSegment,
     FailureCluster,
     FailureCode,
     Intervention,
@@ -118,3 +122,80 @@ async def scenario(env: MockEnvironment, faulted: MockHarness, suite: TaskSuite)
     return Scenario(
         env=env, harness=faulted, suite=suite, cluster=cluster, traces=traces, verdicts=verdicts
     )
+
+
+# The fault the damage probe is structurally unable to get right, kept here so
+# more than one test can point at it. The tool implementation is never rendered
+# into a model prompt, so the model call that later wanted the clipped field has
+# zero bytes from the component that clipped it.
+TRUNCATE_TRUTH = "tool_impl:lookup_reservation"
+TRUNCATE_SEED = 1
+
+
+@dataclass
+class TruncatedToolCase:
+    env: MockEnvironment
+    harness: MockHarness
+    cluster: FailureCluster
+    traces: list[Trace]
+    verdicts: dict[str, Verdict]
+    truth: str = TRUNCATE_TRUTH
+
+    @property
+    def universe(self) -> dict[str, ComponentKind]:
+        return {cid: ref.kind for cid, ref in self.harness.components().items()}
+
+
+async def truncated_tool_case(suite: TaskSuite) -> TruncatedToolCase:
+    """Clip lookup_reservation's result so `seat` never arrives at the step that wants it."""
+    harness = default_harness()
+    env = MockEnvironment(suite)
+    mutator = next(m for m in BUILTIN_MUTATORS if m.name == "degrade_tool_output_truncate")
+    mutation = mutator.mutate(
+        harness.components()[TRUNCATE_TRUTH], harness.read(TRUNCATE_TRUTH), seed=TRUNCATE_SEED
+    )
+    damaged = harness.with_intervention(
+        Intervention(component_id=TRUNCATE_TRUTH, kind="substitute", payload=mutation.text)
+    )
+
+    failures: list[tuple[Task, Trace, Verdict]] = []
+    for task in suite.tasks:
+        trace = await env.rollout(damaged, task, seed=0)
+        verdict = await env.verify(task, trace)
+        if not verdict.passed:
+            failures.append((task, trace, verdict))
+    assert failures, "the clipped tool result changed nothing"
+
+    clusters = cluster_failures(observe_all(failures))
+    cluster = clusters[0]
+    return TruncatedToolCase(
+        env=env,
+        harness=damaged,
+        cluster=cluster,
+        traces=[tr for _, tr, _ in failures if tr.trace_id in cluster.trace_ids],
+        verdicts={tr.trace_id: v for _, tr, v in failures if tr.trace_id in cluster.trace_ids},
+    )
+
+
+def with_framing(trace: Trace, nbytes: int) -> Trace:
+    """Prepend a block of render framing to every span that has provenance.
+
+    The mock's renderer emits only attributed segments, so a trace carrying any
+    has to be built. A renderer with a header, a separator or a tool block
+    produces exactly this shape.
+    """
+    spans = []
+    for span in trace.spans:
+        if not span.provenance:
+            spans.append(span)
+            continue
+        shifted = [
+            ContextSegment(seg.start + nbytes, seg.end + nbytes, seg.component_id)
+            for seg in span.provenance
+        ]
+        spans.append(
+            span.model_copy(
+                update={"provenance": [ContextSegment(0, nbytes, UNATTRIBUTED_ID), *shifted]}
+            )
+        )
+    return trace.model_copy(update={"spans": spans})

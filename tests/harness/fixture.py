@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from harnessgrad.env.mock import PROVIDES_PREFIX, MockHarness, default_harness
+from harnessgrad.env.mock import PROVIDES_PREFIX, MockHarness, default_harness, parse_provides
 from harnessgrad.harness import GitHarness, init_harness
 from harnessgrad.types import ComponentKind
 
@@ -78,12 +78,9 @@ def write_example_harness(dest: Path) -> Path:
     for cid, ref in mock.components().items():
         text = mock.read(cid)
         if cid == JSON_COMPONENT:
-            provides = next(
-                line.partition(":")[2].strip()
-                for line in text.splitlines()
-                if line.startswith("provides:")
-            )
-            text = _json_schema_text(provides)
+            # The mock states this one as a `provides:` line or as a JSON key
+            # depending on the component kind, so ask the mock's parser.
+            text = _json_schema_text(", ".join(sorted(parse_provides(text))))
         path = dest / "components" / ref.kind.value / (ref.name + _EXTENSIONS.get(ref.kind, ".md"))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)

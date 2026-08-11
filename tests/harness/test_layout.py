@@ -208,11 +208,11 @@ def test_walk_files_is_relative_and_skips_git(tmp_path: Path) -> None:
     assert not any(f.startswith(".git/") for f in files)
 
 
-def test_the_example_fixture_discovers_thirteen_components(tmp_path: Path) -> None:
+def test_the_example_fixture_discovers_every_component(tmp_path: Path) -> None:
     root = write_example_harness(tmp_path / "h")
     filename, m = load_manifest_from_dir(root)
     refs = discover(m, walk_files(root))
     assert filename == "harness.json"
-    assert len(refs) == 13
+    assert len(refs) == 15
     assert refs["middleware:redact_pii"].contract.mutable is False
     assert refs["system_rules:core"].contract.invariants == ["provides:"]
