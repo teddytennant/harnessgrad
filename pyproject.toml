@@ -1,0 +1,68 @@
+[project]
+name = "harnessgrad"
+version = "0.1.0"
+description = "Measured credit assignment for agent harnesses"
+readme = "README.md"
+requires-python = ">=3.13"
+license = "MIT"
+authors = [{ name = "Teddy Tennant", email = "teddytennant@icloud.com" }]
+
+dependencies = [
+    "pydantic>=2",
+    "duckdb",
+    "pyarrow",
+    "opentelemetry-sdk",
+    "numpy",
+    "scipy",
+    "statsmodels",
+    "hdbscan",
+    "scikit-learn",
+    "litellm",
+    "typer",
+    "rich",
+]
+
+[project.optional-dependencies]
+# Pulls torch and CUDA. Never a core dependency; the embedder is injectable.
+embed = ["sentence-transformers"]
+# Mirrors the dev dependency group, which is what `uv sync` installs on its own.
+# Kept so `uv sync --extra dev` does not fail for anyone who reaches for it.
+dev = ["pytest", "pytest-asyncio", "ruff", "mypy"]
+
+[project.scripts]
+harnessgrad = "harnessgrad.cli:app"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+    "mypy",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["harnessgrad"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+# ruff format rewrites python blocks inside markdown, and SPEC.md is frozen.
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+warn_unreachable = true
+disallow_untyped_defs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
