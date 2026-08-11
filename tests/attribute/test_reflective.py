@@ -86,7 +86,6 @@ async def test_the_prompt_marks_absent_candidates_and_pins_the_siblings(
     scenario: Scenario,
 ) -> None:
     slices = _slices(scenario)
-    attributor = StructuralAttributor()
     client = FakeLLM([hypotheses_json((FAULT, 0.5))])
     ranker = ReflectiveRanker(client=client)
 
@@ -95,11 +94,12 @@ async def test_the_prompt_marks_absent_candidates_and_pins_the_siblings(
         slices,
         CANDIDATES,
         absent=[FAULT],
-        sibling_components=attributor.sibling_components(slices),
+        sibling_components=["middleware:redact_pii"],
     )
     _, user = client.calls[0]
 
     assert f"{FAULT}: 0 [absent]" in user
+    assert "co-producers pinned at their current values" in user
     assert "middleware:redact_pii" in user
     assert scenario.cluster.signature.failing_check in user
     assert "support: 4 distinct tasks" in user

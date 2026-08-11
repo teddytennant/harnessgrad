@@ -10,10 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
-from scipy.stats import norm
-from statsmodels.stats.proportion import proportion_confint
-
+from harnessgrad._native import load
 from harnessgrad.types import DEFAULT_ALPHA, ProbeBudget
+
+# scipy and statsmodels are C extensions, so they go through the loader shim.
+norm = load("scipy.stats").norm
+proportion_confint = load("statsmodels.stats.proportion").proportion_confint
 
 __all__ = [
     "StopReason",

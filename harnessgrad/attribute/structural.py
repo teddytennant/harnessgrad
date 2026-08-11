@@ -5,12 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
+from harnessgrad.trace.slicing import slice_to_span
 from harnessgrad.types import (
     Attribution,
     AttributionEvidence,
     AttributionMethod,
     ComponentKind,
-    Span,
     SpanKind,
     Trace,
     TraceSlice,
@@ -79,33 +79,28 @@ class StructuralAttributor:
         *,
         failing_checks: Sequence[str] = (),
     ) -> TraceSlice:
-        """Causal path to the focus span, plus its siblings when conditioning is on.
+        """The trace package's slice, with mass narrowed to the causal path.
 
-        Siblings are carried for the diagnoser, not for scoring. Semantic
-        backprop's correction is to show the co-producers pinned at their current
-        values; letting them accumulate mass would just blame whatever ran next.
+        Span selection is `slice_to_span` and nothing here reimplements it, so
+        the time ordering rule (a sibling that ran after the failing call did not
+        co-produce it) holds for attribution too.
+
+        Mass is the one thing that differs. Siblings are carried for the
+        diagnoser, not for scoring: semantic backprop's correction is to show the
+        co-producers pinned at their current values, and letting them accumulate
+        mass would just blame whatever ran next.
         """
-        path = trace.causal_path(focus)
-        spans: list[Span] = list(path)
-        if self.include_siblings:
-            known = {s.span_id for s in spans}
-            spans.extend(s for s in trace.siblings(focus) if s.span_id not in known)
-
+        sliced = slice_to_span(
+            trace,
+            focus,
+            failing_checks=failing_checks,
+            include_siblings=self.include_siblings,
+        )
         mass: dict[str, int] = {}
-        for span in path:
+        for span in trace.causal_path(focus):
             for cid, n in span.mass().items():
                 mass[cid] = mass.get(cid, 0) + n
-        components = sorted({cid for span in spans for cid in span.components()})
-
-        return TraceSlice(
-            trace_id=trace.trace_id,
-            task_id=trace.task_id,
-            focus_span_id=focus,
-            spans=spans,
-            components=components,
-            mass=mass,
-            failing_checks=list(failing_checks),
-        )
+        return sliced.model_copy(update={"mass": mass})
 
     def mass(self, slices: Sequence[TraceSlice]) -> dict[str, int]:
         total: dict[str, int] = {}

@@ -33,6 +33,7 @@ from harnessgrad.harness.layout import (
     discover,
     immutable_files,
     is_immutable,
+    load_manifest_from_dir,
     parse_manifest,
     walk_files,
 )
@@ -78,6 +79,7 @@ __all__ = [
     "immutable_files",
     "init_harness",
     "is_immutable",
+    "load_manifest_from_dir",
     "open_harness",
     "parse_manifest",
     "verify_immutables",

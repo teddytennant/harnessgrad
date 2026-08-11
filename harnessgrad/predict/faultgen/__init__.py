@@ -2,6 +2,7 @@
 
 from harnessgrad.predict.faultgen.injector import (
     FaultInjector,
+    FaultOutcome,
     FaultPlan,
     InMemorySweepStore,
     JsonlSweepStore,
@@ -41,6 +42,7 @@ __all__ = [
     "DropRequiredSchemaField",
     "FaultInjector",
     "FaultMutator",
+    "FaultOutcome",
     "FaultPlan",
     "InMemorySweepStore",
     "InvertConfigBool",

@@ -12,7 +12,7 @@ and redoes anything that was in flight.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, MutableSequence, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -34,10 +34,13 @@ from harnessgrad.types import (
     Split,
     Task,
     TaskSuite,
+    Trace,
+    Verdict,
 )
 
 __all__ = [
     "FaultInjector",
+    "FaultOutcome",
     "FaultPlan",
     "InMemorySweepStore",
     "JsonlSweepStore",
@@ -63,6 +66,28 @@ class FaultPlan:
     component_id: str
     mutator: str
     seed: int
+
+
+@dataclass(frozen=True)
+class FaultOutcome:
+    """One damaged harness and everything the campaign observed under it.
+
+    `sweep` throws the episodes away because the ledger only wants flip records.
+    Attribution wants the traces, so the loop yields them and each caller keeps
+    what it needs.
+    """
+
+    fault: InjectedFault
+    harness: Harness
+    records: list[FlipRecord]
+    episodes: list[tuple[Task, Trace, Verdict]]
+
+    @property
+    def flipped_task_ids(self) -> list[str]:
+        return sorted({r.task_id for r in self.records if r.direction == "regression"})
+
+    def failures(self) -> list[tuple[Task, Trace, Verdict]]:
+        return [(t, tr, v) for t, tr, v in self.episodes if not v.passed]
 
 
 @dataclass
@@ -244,6 +269,55 @@ class FaultInjector:
                     )
         return out
 
+    async def iter_faults(
+        self,
+        harness: Harness,
+        *,
+        seeds: Sequence[int] = (0,),
+        rollout_seeds: Sequence[int] = (0,),
+        components: Iterable[str] | None = None,
+        splits: Iterable[Split] | None = None,
+        max_faults: int | None = None,
+        skipped: MutableSequence[tuple[str, str]] | None = None,
+    ) -> AsyncIterator[FaultOutcome]:
+        """The campaign itself, one damaged harness at a time.
+
+        Nothing is committed here, so a caller that only wants to look does not
+        pollute the store. Mutators that decline are appended to `skipped` rather
+        than raised, because a mutator declining is normal and a campaign should
+        not stop for it.
+        """
+        tasks = self._tasks(splits)
+        plans = self.plan(harness, seeds=seeds, components=components)
+        if max_faults is not None:
+            plans = plans[:max_faults]
+
+        by_name = {m.name: m for m in self.mutators}
+        refs = harness.components()
+        base_ref = harness.git_ref()
+        done = self.store.completed()
+
+        for plan in plans:
+            if plan.fault_id in done:
+                continue
+            ref = refs[plan.component_id]
+            try:
+                mutation = by_name[plan.mutator].mutate(
+                    ref, harness.read(plan.component_id), seed=plan.seed
+                )
+            except MutationError as exc:
+                if skipped is not None:
+                    skipped.append((plan.fault_id, str(exc)))
+                continue
+            damaged = self._damage(harness, ref, mutation)
+            records, episodes, flipped = await self._measure(
+                harness, damaged, ref, mutation, base_ref, tasks, rollout_seeds
+            )
+            fault = mutation.fault.model_copy(
+                update={"harness_ref": base_ref, "expected_flips": sorted(flipped)}
+            )
+            yield FaultOutcome(fault=fault, harness=damaged, records=records, episodes=episodes)
+
     async def sweep(
         self,
         harness: Harness,
@@ -260,36 +334,18 @@ class FaultInjector:
         recorded, because a fault that only flips under one rollout seed is a
         weaker label than one that flips under all of them.
         """
-        tasks = self._tasks(splits)
-        plans = self.plan(harness, seeds=seeds, components=components)
-        if max_faults is not None:
-            plans = plans[:max_faults]
-
-        by_name = {m.name: m for m in self.mutators}
-        refs = harness.components()
-        base_ref = harness.git_ref()
-        done = self.store.completed()
         skipped: list[tuple[str, str]] = []
-
-        for plan in plans:
-            if plan.fault_id in done:
-                continue
-            ref = refs[plan.component_id]
-            try:
-                mutation = by_name[plan.mutator].mutate(
-                    ref, harness.read(plan.component_id), seed=plan.seed
-                )
-            except MutationError as exc:
-                skipped.append((plan.fault_id, str(exc)))
-                continue
-            damaged = self._damage(harness, ref, mutation)
-            records, flipped = await self._measure(
-                harness, damaged, ref, mutation, base_ref, tasks, rollout_seeds
-            )
-            fault = mutation.fault.model_copy(
-                update={"harness_ref": base_ref, "expected_flips": sorted(flipped)}
-            )
-            self.store.commit(fault, records)
+        outcomes = self.iter_faults(
+            harness,
+            seeds=seeds,
+            rollout_seeds=rollout_seeds,
+            components=components,
+            splits=splits,
+            max_faults=max_faults,
+            skipped=skipped,
+        )
+        async for outcome in outcomes:
+            self.store.commit(outcome.fault, outcome.records)
 
         faults, records = self.store.load()
         return SweepReport(faults=faults, records=records, skipped=skipped)
@@ -321,14 +377,16 @@ class FaultInjector:
         base_ref: str,
         tasks: Sequence[Task],
         rollout_seeds: Sequence[int],
-    ) -> tuple[list[FlipRecord], set[str]]:
+    ) -> tuple[list[FlipRecord], list[tuple[Task, Trace, Verdict]], set[str]]:
         records: list[FlipRecord] = []
+        episodes: list[tuple[Task, Trace, Verdict]] = []
         flipped: set[str] = set()
         for task in tasks:
             for seed in rollout_seeds:
                 baseline = await self._baseline(harness, base_ref, task, seed)
                 trace = await self.env.rollout(damaged, task, seed=seed)
                 verdict = await self.env.verify(task, trace)
+                episodes.append((task, trace, verdict))
                 record = FlipRecord(
                     id=f"{mutation.fault.fault_id}|{task.id}|{seed}",
                     provenance=FlipProvenance.INJECTION,
@@ -349,7 +407,7 @@ class FaultInjector:
                 records.append(record)
                 if record.direction == "regression":
                     flipped.add(task.id)
-        return records, flipped
+        return records, episodes, flipped
 
     async def _baseline(self, harness: Harness, base_ref: str, task: Task, seed: int) -> _Baseline:
         key = (base_ref, task.id, seed)

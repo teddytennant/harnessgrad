@@ -27,12 +27,19 @@ def test_the_path_carries_mass_and_the_siblings_do_not(scenario: Scenario) -> No
     sl = attributor.slice_trace(scenario.traces[0], terminal_kind="model_call")
 
     assert sl.focus_span_id == f"{FAULT_TASKS[0]}:s1:model"
-    assert [s.span_id for s in sl.spans][:2] == [f"{FAULT_TASKS[0]}:root", sl.focus_span_id]
-    # redact_pii only ever ran on the middleware span, which is a co-producer of
-    # the task and not of this call.
-    assert "middleware:redact_pii" in sl.components
+    # Spans come back in time order, root first, and stop at the focus. The step 0
+    # call is an earlier sibling so it is carried; the middleware span runs after
+    # the failing call, so it is not a co-producer of it and is left out.
+    assert [s.span_id for s in sl.spans] == [
+        f"{FAULT_TASKS[0]}:root",
+        f"{FAULT_TASKS[0]}:s0:model",
+        sl.focus_span_id,
+    ]
+    assert "middleware:redact_pii" not in sl.components
     assert "middleware:redact_pii" not in sl.mass
-    assert attributor.sibling_components([sl]) == ["middleware:redact_pii"]
+    # Everything left in scope is on the path, so nothing is sibling-only here.
+    assert attributor.sibling_components([sl]) == []
+    assert set(sl.components) == set(sl.mass)
 
 
 def test_mass_matches_the_bytes_the_span_actually_recorded(scenario: Scenario) -> None:

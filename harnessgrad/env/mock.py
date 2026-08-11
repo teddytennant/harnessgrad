@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from harnessgrad.trace.render import render_components
 from harnessgrad.types import (
     Check,
     ComponentKind,
@@ -399,20 +400,15 @@ def _scope_components(harness: MockHarness, scope: SpanKind, tool: str | None) -
 def _render(
     harness: MockHarness, cids: Sequence[str], extra: str = ""
 ) -> tuple[str, list[ContextSegment]]:
-    """Concatenate component texts and record the byte range each one occupies."""
-    parts: list[str] = []
-    segments: list[ContextSegment] = []
-    offset = 0
-    for cid in cids:
-        block = f"### {cid}\n{harness.texts[cid]}\n"
-        raw = block.encode()
-        if harness.texts[cid].strip():
-            segments.append(ContextSegment(offset, offset + len(raw), cid))
-        parts.append(block)
-        offset += len(raw)
-    if extra:
-        parts.append(extra)
-    return "".join(parts), segments
+    """The real provenance renderer, not a lookalike.
+
+    An environment that hand rolls its byte offsets is the one thing the whole
+    design cannot check, so the reference environment uses the shipped renderer
+    and inherits its tiling guarantee. Only attributed segments go on the span:
+    the injected observation belongs to nobody and must not become a candidate.
+    """
+    prompt = render_components(harness.texts, cids, epilogue=extra)
+    return prompt.text, list(prompt.attributed())
 
 
 def ground_truth_flips(harness: MockHarness, suite: TaskSuite, component_id: str) -> set[str]:

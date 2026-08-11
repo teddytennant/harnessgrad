@@ -131,8 +131,10 @@ class HDBSCANClusterer:
         if n < self.min_cluster_size:
             return [0] * n
 
-        import hdbscan
-        import numpy as np
+        from harnessgrad._native import load
+
+        hdbscan = load("hdbscan")
+        np = load("numpy")
 
         matrix = np.asarray(vectors, dtype=float)
         norms = np.linalg.norm(matrix, axis=1, keepdims=True)
