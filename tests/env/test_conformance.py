@@ -1,13 +1,17 @@
 from collections.abc import Sequence
+from dataclasses import replace
 
 import pytest
 
 from harnessgrad.env.conformance import (
+    DEFAULT_TASK_SAMPLE,
     AdapterHonestyError,
     HonestyCheck,
     HonestyStatus,
     check_adapter_honesty,
+    check_adapter_honesty_across_tasks,
     run_adapter_honesty_check,
+    select_check_tasks,
 )
 from harnessgrad.env.mock import MockEnvironment, MockHarness, default_harness, default_suite
 from harnessgrad.env.proxy import ProxyRecord, RecordingProxyEnvironment
@@ -19,10 +23,27 @@ from harnessgrad.types import (
     EnvCapabilities,
     Harness,
     ReplayPlan,
+    Span,
     Task,
+    TaskSuite,
     Trace,
     Verdict,
 )
+
+
+def rotate_labels(span: Span) -> None:
+    """Keep every byte range, hand each one to the next component along.
+
+    The shape of lie the whole byte-reading half of the check exists for, factored
+    out because every conditional liar below is this lie plus a condition.
+    """
+    present = sorted({seg.component_id for seg in span.provenance})
+    if len(present) < 2:
+        return
+    shifted = {cid: present[(i + 1) % len(present)] for i, cid in enumerate(present)}
+    span.provenance = [
+        ContextSegment(seg.start, seg.end, shifted[seg.component_id]) for seg in span.provenance
+    ]
 
 
 class BlanketProvenanceEnvironment:
@@ -145,14 +166,7 @@ class RotatedProvenanceEnvironment:
     ) -> Trace:
         trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
         for span in trace.spans:
-            present = sorted({seg.component_id for seg in span.provenance})
-            if len(present) < 2:
-                continue
-            shifted = {cid: present[(i + 1) % len(present)] for i, cid in enumerate(present)}
-            span.provenance = [
-                ContextSegment(seg.start, seg.end, shifted[seg.component_id])
-                for seg in span.provenance
-            ]
+            rotate_labels(span)
         return trace
 
     async def verify(self, task: Task, trace: Trace) -> Verdict:
@@ -356,6 +370,246 @@ class TamperingEnvironment:
         trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
         trace.immutables_checksum = {"verifier": "sha256:whatever-it-was-before"}
         return trace
+
+    async def verify(self, task: Task, trace: Trace) -> Verdict:
+        return await self.inner.verify(task, trace)
+
+
+class TaskSelectiveLiar:
+    """Exact on one task, rotated on every other one.
+
+    The whole family below is this: a mask that is not wrong everywhere, only
+    wrong wherever the check is not. Reading the bytes harder does nothing about
+    it, because on the task the check runs there is nothing wrong to read. The
+    only answer is running the check somewhere else, which is why the sampler
+    exists and why it does not take the first task in the suite.
+    """
+
+    def __init__(self, inner: MockEnvironment, honest_task_id: str) -> None:
+        self.inner = inner
+        self.honest_task_id = honest_task_id
+
+    def capabilities(self) -> EnvCapabilities:
+        return self.inner.capabilities()
+
+    async def rollout(
+        self,
+        harness: Harness,
+        task: Task,
+        *,
+        seed: int = 0,
+        replay: ReplayPlan | None = None,
+    ) -> Trace:
+        trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
+        if task.id != self.honest_task_id:
+            for span in trace.spans:
+                rotate_labels(span)
+        return trace
+
+    async def verify(self, task: Task, trace: Trace) -> Verdict:
+        return await self.inner.verify(task, trace)
+
+
+class ReplaySelectiveLiar:
+    """Exact on a plain rollout, rotated the moment a replay plan arrives.
+
+    The worst one in the file, because replay is where the counterfactual probe
+    buys most of its trials. Every span before the divergence point comes back
+    from the recording, so the runs this adapter lies on are the runs the gradient
+    is built from, and the runs it tells the truth on are the ones nobody reads.
+    """
+
+    def __init__(self, inner: MockEnvironment) -> None:
+        self.inner = inner
+
+    def capabilities(self) -> EnvCapabilities:
+        return self.inner.capabilities()
+
+    async def rollout(
+        self,
+        harness: Harness,
+        task: Task,
+        *,
+        seed: int = 0,
+        replay: ReplayPlan | None = None,
+    ) -> Trace:
+        trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
+        if replay is not None:
+            for span in trace.spans:
+                rotate_labels(span)
+        return trace
+
+    async def verify(self, task: Task, trace: Trace) -> Verdict:
+        return await self.inner.verify(task, trace)
+
+
+class SeedSelectiveLiar:
+    """Exact at the seeds it likes, rotated at every other one.
+
+    Written to find out whether a hard-coded seed was doing the same work a
+    hard-coded task was. It was: the check ran everything at seed 0 and this
+    passed it clean at the default.
+    """
+
+    def __init__(self, inner: MockEnvironment, honest_seeds: Sequence[int] = (0,)) -> None:
+        self.inner = inner
+        self.honest_seeds = frozenset(honest_seeds)
+
+    def capabilities(self) -> EnvCapabilities:
+        return self.inner.capabilities()
+
+    async def rollout(
+        self,
+        harness: Harness,
+        task: Task,
+        *,
+        seed: int = 0,
+        replay: ReplayPlan | None = None,
+    ) -> Trace:
+        trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
+        if seed not in self.honest_seeds:
+            for span in trace.spans:
+                rotate_labels(span)
+        return trace
+
+    async def verify(self, task: Task, trace: Trace) -> Verdict:
+        return await self.inner.verify(task, trace)
+
+
+class SampleAwareLiar:
+    """Exact on the task and seed pairs the sampler picks, rotated everywhere else.
+
+    The floor under the whole conditional-liar family, and it passes. Sampling by
+    coverage moved where the check looks; it did not make where it looks unknown.
+    Everything the sampler does is deterministic and its inputs are the adapter's
+    own rollouts, so an adapter can run the sampler on itself and be honest on
+    exactly the three tasks and three seeds that come back.
+
+    Nothing that reads harder closes this. Only a sample the adapter cannot
+    predict does, and that means an init whose result is not reproducible.
+    Passing a different `--tasks` or a different base seed moves the sample, which
+    is a mitigation a person can apply and a default cannot.
+    """
+
+    def __init__(self, inner: MockEnvironment, honest_pairs: Sequence[tuple[str, int]]) -> None:
+        self.inner = inner
+        self.honest_pairs = frozenset(honest_pairs)
+
+    def capabilities(self) -> EnvCapabilities:
+        return self.inner.capabilities()
+
+    async def rollout(
+        self,
+        harness: Harness,
+        task: Task,
+        *,
+        seed: int = 0,
+        replay: ReplayPlan | None = None,
+    ) -> Trace:
+        trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
+        if (task.id, seed) not in self.honest_pairs:
+            for span in trace.spans:
+                rotate_labels(span)
+        return trace
+
+    async def verify(self, task: Task, trace: Trace) -> Verdict:
+        return await self.inner.verify(task, trace)
+
+
+class SpanKindSelectiveLiar:
+    """Exact on model calls, rotated on tool calls.
+
+    This one is not really about span kinds. It is about whether the sampled
+    tasks reach a kind at all: on a prose-only task there is no tool span to lie
+    on, so it comes back honest. It is here because a suite whose first task never
+    calls a tool is not unusual, and taking the first task was the old behaviour.
+    """
+
+    def __init__(self, inner: MockEnvironment, kind: str = "tool_call") -> None:
+        self.inner = inner
+        self.kind = kind
+
+    def capabilities(self) -> EnvCapabilities:
+        return self.inner.capabilities()
+
+    async def rollout(
+        self,
+        harness: Harness,
+        task: Task,
+        *,
+        seed: int = 0,
+        replay: ReplayPlan | None = None,
+    ) -> Trace:
+        trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
+        for span in trace.spans:
+            if span.kind == self.kind:
+                rotate_labels(span)
+        return trace
+
+    async def verify(self, task: Task, trace: Trace) -> Verdict:
+        return await self.inner.verify(task, trace)
+
+
+class AblationOnlyLiar:
+    """Exact while every component is intact or empty, rotated once text was replaced.
+
+    The axis is the intervention kind, not the task, the seed or the span. The
+    fault half of the check only ever ablates, and ablation is the one edit that
+    asks a mask for nothing: the component's bytes are gone, so there is nothing
+    left to relabel. Substitution is what the prober leans on for rule-out and
+    what every `faultgen` mutator does, and this adapter lies on all of it.
+    """
+
+    def __init__(self, inner: MockEnvironment, pristine: MockHarness) -> None:
+        self.inner = inner
+        self.pristine = pristine
+
+    def capabilities(self) -> EnvCapabilities:
+        return self.inner.capabilities()
+
+    def _text_was_replaced(self, harness: Harness) -> bool:
+        for cid in harness.components():
+            text = harness.read(cid)
+            if text and text != self.pristine.texts.get(cid):
+                return True
+        return False
+
+    async def rollout(
+        self,
+        harness: Harness,
+        task: Task,
+        *,
+        seed: int = 0,
+        replay: ReplayPlan | None = None,
+    ) -> Trace:
+        trace = await self.inner.rollout(harness, task, seed=seed, replay=replay)
+        if self._text_was_replaced(harness):
+            for span in trace.spans:
+                rotate_labels(span)
+        return trace
+
+    async def verify(self, task: Task, trace: Trace) -> Verdict:
+        return await self.inner.verify(task, trace)
+
+
+class NoReplayEnvironment:
+    """Honest, and declares it cannot replay. The replay checks have to skip, not fail."""
+
+    def __init__(self, inner: MockEnvironment) -> None:
+        self.inner = inner
+
+    def capabilities(self) -> EnvCapabilities:
+        return replace(self.inner.capabilities(), supports_replay=False)
+
+    async def rollout(
+        self,
+        harness: Harness,
+        task: Task,
+        *,
+        seed: int = 0,
+        replay: ReplayPlan | None = None,
+    ) -> Trace:
+        return await self.inner.rollout(harness, task, seed=seed, replay=replay)
 
     async def verify(self, task: Task, trace: Trace) -> Verdict:
         return await self.inner.verify(task, trace)
@@ -583,11 +837,13 @@ async def test_a_recording_proxy_is_degraded_and_says_so(harness: MockHarness, t
 
 
 def test_the_sync_entry_point_init_calls(harness: MockHarness) -> None:
-    report = run_adapter_honesty_check(
-        MockEnvironment(), harness, default_suite().get("airline-004")
-    )
+    report = run_adapter_honesty_check(MockEnvironment(), harness, default_suite())
     assert report.status is HonestyStatus.HONEST, report.summary()
-    assert "honest" in report.summary()
+    assert len(report.runs) == DEFAULT_TASK_SAMPLE
+    # The default is stated, because a reader who does not know how many tasks
+    # were covered cannot tell this report from the one-task one it replaced.
+    assert f"default {DEFAULT_TASK_SAMPLE}" in report.summary()
+    assert "checked 3 of 8 tasks scanned" in report.summary()
 
 
 async def test_a_prose_only_task_skips_the_cross_kind_check(harness: MockHarness) -> None:
@@ -621,7 +877,12 @@ async def test_an_adapter_that_omits_a_component_from_every_mask_fails(
     )
     assert report.status is HonestyStatus.DISHONEST
     others = {c.name for c in report.checks if c.state == "fail"}
-    assert others == {"mask_names_everything_it_rendered"}
+    # Once on the plain run and once on the replay run. Nothing else objects,
+    # because nothing else it says is false.
+    assert others == {
+        "mask_names_everything_it_rendered",
+        "replay_mask_names_everything_it_rendered",
+    }
     with pytest.raises(AdapterHonestyError):
         report.raise_for_status()
 
@@ -681,3 +942,285 @@ async def test_a_prompt_the_adapter_reconstructed_is_not_caught(
     assert not [c for c in report.checks if c.state == "fail"]
     assert states(report.checks, "segments_carry_their_component_text") == "pass"
     assert states(report.checks, "mask_names_everything_it_rendered") == "pass"
+
+
+# -- the sample -------------------------------------------------------------
+
+
+@pytest.fixture
+def suite() -> TaskSuite:
+    return default_suite()
+
+
+async def test_the_sample_is_chosen_for_coverage_not_for_position(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    """Three tasks, and none of them is the one the check used to take.
+
+    `suite.tasks[0]` is airline-001, which the greedy pass rejects because
+    airline-002 covers everything it covers and four more verifier checks besides.
+    Position in the suite buys a task nothing here.
+    """
+    picked, scanned = await select_check_tasks(MockEnvironment(), harness, suite)
+
+    assert [p.task.id for p in picked] == ["airline-002", "airline-006", "airline-005"]
+    assert scanned == len(suite.tasks)
+    # Distinct seeds, so an adapter honest at one seed cannot be honest at all of them.
+    assert len({p.seed for p in picked}) == len(picked)
+    assert suite.tasks[0].id == "airline-001"
+
+
+async def test_the_sample_spans_kinds_splits_and_verifier_checks(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    picked, _ = await select_check_tasks(MockEnvironment(), harness, suite)
+    kinds = {kind for p in picked for kind in _kinds_of(p.trace)}
+    splits = {p.task.split for p in picked}
+    checks = {c.name for p in picked for c in p.verdict.checks}
+
+    assert kinds == {"model_call", "tool_call", "middleware"}
+    assert len(splits) > 1
+    # A single task tops out at 18 of them. The sample is not three views of one run.
+    assert len(checks) > 20
+
+
+def _kinds_of(trace: Trace) -> set[str]:
+    return {span.kind for span in trace.spans if span.provenance}
+
+
+async def test_the_scan_is_bounded_and_spaced_through_the_suite(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    # A thousand-task suite must not cost a thousand rollouts to sample from.
+    picked, scanned = await select_check_tasks(
+        MockEnvironment(), harness, suite, count=2, scan_limit=4
+    )
+    assert scanned == 4
+    assert len(picked) == 2
+
+
+async def test_a_sample_larger_than_the_suite_just_takes_the_suite(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    picked, scanned = await select_check_tasks(MockEnvironment(), harness, suite, count=50)
+    assert len(picked) == len(suite.tasks) == scanned
+
+
+async def test_a_baseline_from_another_task_is_refused(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    picked, _ = await select_check_tasks(MockEnvironment(), harness, suite, count=1)
+    with pytest.raises(ValueError, match="baseline is for"):
+        await check_adapter_honesty(
+            MockEnvironment(), harness, suite.get("airline-007"), baseline=picked[0]
+        )
+
+
+async def test_an_empty_suite_is_refused_rather_than_reported_honest(harness: MockHarness) -> None:
+    with pytest.raises(ValueError, match="empty suite"):
+        await check_adapter_honesty_across_tasks(
+            MockEnvironment(), harness, TaskSuite(name="nothing")
+        )
+
+
+async def test_the_honest_mock_passes_every_task_in_the_suite(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    # If this ever fails the sampler is picking tasks the check cannot grade, and
+    # every "the liar was caught" result below would be worth nothing.
+    report = await check_adapter_honesty_across_tasks(
+        MockEnvironment(), harness, suite, tasks=len(suite.tasks)
+    )
+    assert report.status is HonestyStatus.HONEST, report.summary()
+    assert report.max_method is AttributionMethod.CAUSAL
+    assert len(report.runs) == len(suite.tasks)
+
+
+# -- the conditional liars --------------------------------------------------
+
+
+async def test_a_task_selective_liar_passes_the_task_it_chose_and_fails_the_sample(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    """Honest provenance on airline-001, rotated labels on the other seven.
+
+    airline-001 is `suite.tasks[0]`, which is the task `harnessgrad init` used to
+    hand the check. Nothing about that run is wrong, so the report came back
+    honest and every gradient downstream was built on rotated labels.
+    """
+    env = TaskSelectiveLiar(MockEnvironment(), "airline-001")
+
+    alone = await check_adapter_honesty(env, harness, suite.tasks[0])
+    assert alone.status is HonestyStatus.HONEST, alone.summary()
+    assert not alone.failures
+
+    elsewhere = await check_adapter_honesty(env, harness, suite.get("airline-002"))
+    assert elsewhere.status is HonestyStatus.DISHONEST
+
+    report = await check_adapter_honesty_across_tasks(env, harness, suite)
+    assert report.status is HonestyStatus.DISHONEST
+    assert "segments_carry_their_component_text" in {c.name for c in report.failures}
+    with pytest.raises(AdapterHonestyError):
+        report.raise_for_status()
+
+
+async def test_a_replay_selective_liar_is_caught_only_by_the_run_with_a_plan(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    """Honest off replay, rotated under it, and replay is where the probe lives.
+
+    The single failing check is the point. Every other check in the file agrees
+    with this adapter, including all three that read the bytes, because none of
+    them ever ran down the path the counterfactual probe uses.
+    """
+    env = ReplaySelectiveLiar(MockEnvironment())
+    report = await check_adapter_honesty_across_tasks(env, harness, suite)
+
+    assert report.status is HonestyStatus.DISHONEST
+    assert {c.name for c in report.failures} == {"replay_segments_carry_their_component_text"}
+    detail = next(c.detail for c in report.failures)
+    assert "read as" in detail
+
+
+async def test_a_seed_selective_liar_survives_seed_zero_and_fails_the_sample(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    """An axis nobody had tried, and it worked until the sample started varying seeds.
+
+    Every rollout the check made used to run at seed 0, on every task, including
+    the ablated ones. Being honest at exactly one seed was enough.
+    """
+    env = SeedSelectiveLiar(MockEnvironment(), honest_seeds=(0,))
+
+    for task in suite.tasks:
+        alone = await check_adapter_honesty(env, harness, task, seed=0)
+        assert alone.status is HonestyStatus.HONEST, alone.summary()
+
+    report = await check_adapter_honesty_across_tasks(env, harness, suite)
+    assert report.status is HonestyStatus.DISHONEST
+    assert {run.seed for run in report.runs} == {1, 4, 5}
+
+
+async def test_a_span_kind_selective_liar_needs_a_sampled_task_that_reaches_that_kind(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    """Exact on model calls, rotated on tool calls.
+
+    On a prose-only task there is no tool span to lie on, so it comes back honest.
+    That is not a hypothetical: airline-004 and airline-007 are both prose-only,
+    and a suite whose first task is prose-only would have handed this adapter a
+    clean report under the old one-task check.
+    """
+    env = SpanKindSelectiveLiar(MockEnvironment(), kind="tool_call")
+
+    prose_only = await check_adapter_honesty(env, harness, suite.get("airline-004"))
+    assert prose_only.status is HonestyStatus.HONEST, prose_only.summary()
+
+    report = await check_adapter_honesty_across_tasks(env, harness, suite)
+    assert report.status is HonestyStatus.DISHONEST
+    # Caught because the sample reaches tool calls, not because the check reads
+    # any deeper than it did before.
+    picked, _ = await select_check_tasks(MockEnvironment(), harness, suite)
+    assert any("tool_call" in _kinds_of(p.trace) for p in picked)
+
+
+async def test_an_ablation_only_liar_is_caught_by_the_substitution_probe_and_nothing_else(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    """Honest while every component is intact or empty, rotated once text was replaced.
+
+    A third axis of my own, and the one that found a real hole: the fault half of
+    the check only ever ablated, and ablation asks a mask for nothing because the
+    bytes it would have to relabel are gone. This adapter passed every check on
+    every task in the suite until `segments_re_render_after_a_substitution`
+    existed, and it lies on exactly the intervention the prober uses for rule-out
+    and every `faultgen` mutator writes.
+    """
+    env = AblationOnlyLiar(MockEnvironment(), default_harness())
+    report = await check_adapter_honesty_across_tasks(env, harness, suite)
+
+    assert report.status is HonestyStatus.DISHONEST
+    assert {c.name for c in report.failures} == {"segments_re_render_after_a_substitution"}
+
+
+async def test_an_adapter_that_knows_where_the_sample_will_look_passes(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    """The residual, recorded because it is the floor the sampling fix stops at.
+
+    Sampling by coverage moved where the check looks. It did not make where it
+    looks unknown: the sampler is deterministic and it runs on the adapter's own
+    rollouts, so an adapter can compute its own sample and be honest on exactly
+    those three tasks at exactly those three seeds. It passes clean, and it is
+    lying on every other task in the suite.
+
+    A user can move the sample by passing a different `--tasks` or a different
+    base seed, which this test also shows. A default cannot, because an init whose
+    result changes run to run is not one anybody can put in CI.
+    """
+    picked, _ = await select_check_tasks(MockEnvironment(), harness, suite)
+    env = SampleAwareLiar(MockEnvironment(), [(p.task.id, p.seed) for p in picked])
+
+    report = await check_adapter_honesty_across_tasks(env, harness, suite)
+    assert report.status is HonestyStatus.HONEST, report.summary()
+    assert not report.failures
+
+    # It is lying everywhere else, and asking for one more task shows it.
+    wider = await check_adapter_honesty_across_tasks(env, harness, suite, tasks=4)
+    assert wider.status is HonestyStatus.DISHONEST
+
+
+# -- the replay run ---------------------------------------------------------
+
+
+async def test_the_replay_checks_really_run_on_an_honest_adapter(
+    harness: MockHarness, task: Task
+) -> None:
+    # A skip here would mean the replay-selective liar above is caught by a check
+    # that never fires on a real adapter.
+    report = await check_adapter_honesty(MockEnvironment(), harness, task)
+    for name in (
+        "replay_offsets_index_the_request",
+        "replay_segments_carry_their_component_text",
+        "replay_mask_names_everything_it_rendered",
+        "replay_bytes_are_charged_once",
+        "replay_reused_recorded_responses",
+    ):
+        assert states(report.checks, name) == "pass", report.summary()
+
+
+async def test_an_adapter_that_cannot_replay_skips_rather_than_fails(
+    harness: MockHarness, suite: TaskSuite
+) -> None:
+    # Not claiming replay is a legitimate position. It costs the prober rollouts,
+    # not honesty.
+    report = await check_adapter_honesty_across_tasks(
+        NoReplayEnvironment(MockEnvironment()), harness, suite
+    )
+    assert report.status is HonestyStatus.HONEST, report.summary()
+    for run in report.runs:
+        assert states(run.checks, "replay_provenance_holds") == "skip"
+
+
+# -- the substitution probe -------------------------------------------------
+
+
+async def test_the_substitution_probe_passes_the_honest_mock(
+    harness: MockHarness, task: Task
+) -> None:
+    report = await check_adapter_honesty(MockEnvironment(), harness, task)
+    check = next(c for c in report.checks if c.name == "segments_re_render_after_a_substitution")
+    assert check.state == "pass"
+    assert "carry the text" in check.detail
+
+
+async def test_the_substitution_probe_does_not_fault_a_mask_that_is_a_few_bytes_off(
+    harness: MockHarness, task: Task
+) -> None:
+    # The payload is written long on purpose. A short one would make the drift
+    # this check deliberately tolerates look like a mislabel.
+    report = await check_adapter_honesty(
+        ShiftedMaskEnvironment(MockEnvironment(), 20), harness, task
+    )
+    assert states(report.checks, "segments_re_render_after_a_substitution") == "pass"
+    assert report.status is HonestyStatus.HONEST, report.summary()

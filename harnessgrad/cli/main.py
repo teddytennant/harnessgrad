@@ -24,7 +24,11 @@ from harnessgrad.cli.bundle import Episode, EpisodeBundle, read_bundle, write_bu
 from harnessgrad.cli.scaffold import ADAPTER_NAME, scaffold
 from harnessgrad.cluster import cluster_failures, consensus_gate, observe_all
 from harnessgrad.env.capabilities import capability_summary
-from harnessgrad.env.conformance import AdapterHonestyError, run_adapter_honesty_check
+from harnessgrad.env.conformance import (
+    DEFAULT_TASK_SAMPLE,
+    AdapterHonestyError,
+    run_adapter_honesty_check,
+)
 from harnessgrad.ledger import Ledger, audit_partitions, default_private_root, format_audit
 from harnessgrad.predict.faultgen import FaultInjector, JsonlSweepStore
 from harnessgrad.report import CampaignConfig, KeywordDiagnoser, render, run_campaign
@@ -70,6 +74,17 @@ def init(
     strict: Annotated[
         bool, typer.Option("--strict", help="fail on a degraded adapter, not only a dishonest one")
     ] = False,
+    tasks: Annotated[
+        int,
+        typer.Option(
+            "--tasks",
+            min=1,
+            help=(
+                f"how many suite tasks to check, default {DEFAULT_TASK_SAMPLE}; "
+                "they are chosen for coverage, not taken off the front of the suite"
+            ),
+        ),
+    ] = DEFAULT_TASK_SAMPLE,
 ) -> None:
     """Scaffold a harness and adapter, then check the adapter tells the truth.
 
@@ -77,6 +92,10 @@ def init(
     the adapter reports actually narrows. An adapter that says every component
     was in scope for every span passes every naive test and silently degrades
     every gradient after it to whole harness credit, so it is caught here.
+
+    It runs on several tasks, each at its own seed, and gives each one a second
+    run with a replay plan attached. One task at one seed with no plan is a check
+    an adapter can pass by telling the truth in exactly one place.
     """
     if write:
         written = scaffold(dest)
@@ -93,7 +112,7 @@ def init(
         console.print("[red]adapter suite is empty, nothing to check[/red]")
         raise typer.Exit(2)
 
-    report = run_adapter_honesty_check(got.env, got.harness, got.suite.tasks[0])
+    report = run_adapter_honesty_check(got.env, got.harness, got.suite, tasks=tasks)
     console.print(report.summary())
     try:
         report.raise_for_status(allow_degraded=not strict)

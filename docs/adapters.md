@@ -77,9 +77,10 @@ produced the response, not a reconstruction of them.
 uv run harnessgrad init ./harness --adapter mymod:bundle
 ```
 
-That injects a known single-component fault, runs 14 named checks, and prints each one with
-its state. `degraded` means you did not claim provenance, which is honest. `dishonest` fails
-the command. Run it without `--adapter` to see the same 14 pass against the shipped mock.
+That runs 20 named checks against each of three tasks and prints every one with its state.
+`degraded` means you did not claim provenance, which is honest. `dishonest` fails the
+command. Run it without `--adapter` to see all 60 pass against the shipped mock. An adapter
+that does not declare `supports_replay` gets 16 per task instead.
 
 The first failure it was built for is the adapter that lists every component in scope on
 every span. That one never contradicts anything and quietly turns every gradient downstream
@@ -102,29 +103,90 @@ it, because it never says anything false. Byte counting cannot, and neither can
 component has none, so the fault always lands somewhere else and the whole fault half of the
 report comes back clean.
 
+### Where it runs matters as much as what it reads
+
+A mask does not have to be wrong everywhere. It only has to be right wherever the check
+looks, and until recently the check looked in exactly one place: the first task in your
+suite, at seed 0, on a plain rollout, with one component ablated. Four conditions, all of
+them fixed, all of them easy to detect from inside an adapter. Reading the bytes harder does
+nothing about that, so three of the four now vary.
+
+**Several tasks, chosen for coverage.** `--tasks` defaults to 3. They are not the first
+three. Each candidate is rolled out once and described by the span kinds that carried a
+mask, the components some mask named, the verifier checks it was graded on, its split and
+whether it passed; the sample then grows greedily by whichever task adds the most unseen
+ground. On the mock suite that picks airline-002, airline-006 and airline-005, and rejects
+airline-001, which is what the old check ran. The scan is capped at four times the sample
+and spaced through the suite, and the scan of a task that gets picked is reused as its
+baseline, so a large suite does not cost a rollout per task.
+
+**Its own seed per task.** The sampled tasks run at different seeds. One task's baseline and
+its fault probes still share a seed, because a counterfactual across two seeds measures the
+seed.
+
+**A run with a replay plan attached.** If you declare `supports_replay`, every sampled task
+is run a second time with a plan of recorded responses, and the four `replay_*` checks read
+the mask on that run. This is not a corner case. Replay is where the counterfactual probe
+buys most of its trials: every span before the divergence point comes back from the
+recording, so most probe rollouts go down that path and almost none go down the plain one.
+An adapter whose provenance is exact on a plain rollout and rotated under replay is honest
+on the runs nobody reads and lying on the runs the gradient is built from.
+`replay_reused_recorded_responses` is advisory and reports how much of the plan you actually
+used; nothing outside your adapter can force you to use any of it.
+
+**A substitution, not only an ablation.** `segments_re_render_after_a_substitution` replaces
+one component's text with a block of vocabulary that appears nowhere in the harness and
+reads the mask again. Ablation is the one edit that asks a mask for nothing, because the
+bytes it would have to relabel are gone; substitution is what the prober leans on for
+rule-out and what every `faultgen` mutator writes. An adapter honest about ablation and
+rotated about substitution passed everything else in this file.
+
 ### Know its limits
 
-Both halves of every byte comparison come from you: the segments and the
-`request["prompt"]` they index. An adapter that reports a prompt rebuilt from its own mask
-is consistent with itself and passes all 14. That is the other reason to put the exact
-rendered text in `span.request["prompt"]` rather than a reconstruction. Closing it needs the
-prompt to arrive from somewhere the adapter does not control, which the `Environment`
-protocol does not currently offer.
+Every hole below is one somebody has actually written an adapter for. The ones that still
+pass are kept as fixtures in `tests/env/test_conformance.py` that assert they pass.
 
-The omission check tests verbatim containment, so a renderer that reflows, templates, or
-summarizes the text it was handed can still drop a component and pass. That is the same
-resolution limit `segments_carry_their_component_text` has in the other direction, which is
-why that one condemns a summarizing renderer rather than trying to grade it: it cannot tell
-a renderer that summarizes a component from one that mislabels it, so it fails both.
+**The prompt is yours too.** Both halves of every byte comparison come from you: the
+segments and the `request["prompt"]` they index. An adapter that reports a prompt rebuilt
+from its own mask is consistent with itself and passes all 20. That is the other reason to
+put the exact rendered text in `span.request["prompt"]` rather than a reconstruction.
+Closing it needs the prompt to arrive from somewhere the adapter does not control, which the
+`Environment` protocol does not currently offer. Fixture:
+`ReconstructedPromptEnvironment`, and it passes.
 
-`bytes_are_charged_once` is an upper bound on mass and nothing else. Nothing in the file
-puts a lower bound on it. What actually stops a mask that names every component and charges
-each one a single byte is `segments_carry_their_component_text`, which reads those bytes and
-reports that 0% of the component is in them. Mass accounting never sees it.
+**The sample is predictable.** Sampling by coverage moved where the check looks. It did not
+make where it looks unknown. The sampler is deterministic and it runs on your own rollouts,
+so an adapter can compute its own sample and be honest on exactly those three tasks at
+exactly those three seeds while rotating every label on the other five. Fixture:
+`SampleAwareLiar`, and it passes. Passing a different `--tasks` or a different base seed
+moves the sample, which is a mitigation a person can apply and a default cannot: an init
+whose result changes run to run is not one anybody can put in CI. `SeedSelectiveLiar` is the
+narrow version of the same thing, honest at one seed, and that one fails.
 
-`tests/env/test_conformance.py` keeps one adapter per failure mode above as a permanent
-fixture, including the reconstructed-prompt one that passes every check. The floor is
-written down rather than assumed away.
+**A kind the sample never reaches is a kind nobody checked.** `SpanKindSelectiveLiar` is
+exact on model calls and rotated on tool calls. It fails on the mock suite because the
+sample reaches tool spans. On a suite where it does not, it comes back honest, and that is
+not hypothetical: airline-004 and airline-007 are both prose-only, and a suite whose tasks
+are all prose gives this adapter a clean report. The same goes for any span kind, component
+or code path your sample happens to miss. Raise `--tasks` if your suite is heterogeneous.
+
+**Verbatim containment.** The omission check tests verbatim containment, so a renderer that
+reflows, templates, or summarizes the text it was handed can still drop a component and
+pass. That is the same resolution limit `segments_carry_their_component_text` has in the
+other direction, which is why that one condemns a summarizing renderer rather than trying to
+grade it: it cannot tell a renderer that summarizes a component from one that mislabels it,
+so it fails both.
+
+**Mass has a ceiling and no floor.** `bytes_are_charged_once` is an upper bound on mass and
+nothing else. Nothing in the file puts a lower bound on it. What actually stops a mask that
+names every component and charges each one a single byte is
+`segments_carry_their_component_text`, which reads those bytes and reports that 0% of the
+component is in them. Mass accounting never sees it.
+
+**One component per substitution.** The substitution probe replaces the component the fault
+already picked, which is the heaviest one whose ablation moved the verdict. An adapter that
+re-renders honestly for that component and not for others is not something the probe would
+separate.
 
 ```
 uv run pytest tests/env/test_conformance.py -q

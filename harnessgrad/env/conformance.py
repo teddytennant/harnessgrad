@@ -2,7 +2,7 @@
 
 Injects one known single-component fault and asks whether the adapter's
 provenance actually narrows, and whether it was ever true in the first place.
-Four adapters have to fail here, and each one fails a different check:
+Six adapters have to fail here, and each one fails a different check:
 
   - the blanket adapter, which lists every component on every span. It never
     contradicts anything and turns every downstream gradient into whole-harness
@@ -17,16 +17,32 @@ Four adapters have to fail here, and each one fails a different check:
   - the omitting adapter, whose segments are all exact and which quietly leaves
     one component off every mask. It says nothing false. What condemns it is the
     text in the prompt that no segment accounts for.
+  - the task-selective adapter, exact on one task and rotated everywhere else.
+    Nothing about a single run separates it from an honest one, which is why the
+    check samples several tasks instead of taking whatever the suite lists first.
+  - the replay-selective adapter, exact on a plain rollout and rotated the moment
+    a replay plan is attached. Replay is where the counterfactual probe buys most
+    of its trials, so this one is honest exactly where nobody was looking until
+    the check started attaching a plan of its own.
 
 The middle two are why the byte-level checks compare `request['prompt']` against
-`harness.read(cid)` rather than trusting the arithmetic. The last one is why one
-check reads in the other direction as well. Exact byte ranges are the framework's
-central claim and this is the only thing defending it.
+`harness.read(cid)` rather than trusting the arithmetic. The omitting one is why
+one check reads in the other direction as well. Exact byte ranges are the
+framework's central claim and this is the only thing defending it.
+
+The last two are a different shape of lie: the mask is not wrong everywhere, it
+is wrong wherever the check is not. Nothing about reading harder catches those.
+What catches them is running the check in more than one place, so
+`check_adapter_honesty` covers one task and `check_adapter_honesty_across_tasks`
+picks several of them, each at its own seed, and every one of them gets a run
+with a replay plan attached.
 
 What none of it defends against: the prompt and the segments both come from the
 adapter, so an adapter that reports a prompt built from its own mask agrees with
 every check here. `tests/env/test_conformance.py` keeps that case as a fixture
-that passes, so the floor is written down rather than assumed away.
+that passes, so the floor is written down rather than assumed away. The same file
+keeps the conditional liars that are still uncaught. `docs/adapters.md` lists all
+of them.
 
 Three outcomes. `honest` means the mask narrows, carries the text it claims,
 accounts for the text it rendered, and moved with the fault. `degraded` means the
@@ -41,9 +57,9 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -52,22 +68,30 @@ from harnessgrad.harness.immutables import verify_rollout
 from harnessgrad.trace.render import UNATTRIBUTED_ID
 from harnessgrad.types import (
     AttributionMethod,
+    EnvCapabilities,
     Environment,
     Harness,
     Intervention,
+    ReplayPlan,
     Span,
     Task,
+    TaskSuite,
     Trace,
     Verdict,
 )
 
 __all__ = [
+    "DEFAULT_TASK_SAMPLE",
     "AdapterHonestyError",
     "HonestyCheck",
     "HonestyReport",
     "HonestyStatus",
+    "SuiteHonestyReport",
+    "TaskBaseline",
     "check_adapter_honesty",
+    "check_adapter_honesty_across_tasks",
     "run_adapter_honesty_check",
+    "select_check_tasks",
 ]
 
 CheckState = Literal["pass", "fail", "skip"]
@@ -87,6 +111,28 @@ _MIN_TEXT_COVERAGE = 0.5
 # component rendered inside another is charged to both, so a nested renderer sits
 # higher. Past this the mask is claiming the same bytes for everybody.
 _MAX_OVERLAP = 3.0
+
+# How many suite tasks the check covers. Three because one is what a
+# task-selective liar needs, and because every task past the first costs a
+# baseline, a replay run and up to `max_candidates` ablations.
+DEFAULT_TASK_SAMPLE = 3
+
+# Vocabulary the substitution probe writes into a component. Nonsense on purpose:
+# it has to be a word no harness would already contain, or the check would grade
+# a mask by text the mask could have gotten from anywhere.
+_SUBSTITUTE_MARKER = "zqxjvk_substituted_by_the_honesty_check"
+
+# Tasks scanned to choose those three, as a multiple of the sample. Scanning is
+# one rollout and one verify per task, and the scan of a task that gets picked is
+# reused as its baseline, so only the rejected ones are paid for.
+_SCAN_MULTIPLE = 4
+
+# Weakest to strongest, for taking the best method any sampled task established.
+_METHOD_RANK = {
+    AttributionMethod.REFLECTIVE: 0,
+    AttributionMethod.STRUCTURAL: 1,
+    AttributionMethod.CAUSAL: 2,
+}
 
 
 class HonestyStatus(StrEnum):
@@ -119,6 +165,7 @@ class HonestyReport(BaseModel):
     # seen to move the verdict. No capability flag can say that.
     max_method: AttributionMethod
     task_id: str = ""
+    seed: int = 0
     component_id: str = ""
     baseline_trace_id: str = ""
     probe_trace_id: str = ""
@@ -144,10 +191,80 @@ class HonestyReport(BaseModel):
         return "\n".join(lines)
 
 
+class SuiteHonestyReport(BaseModel):
+    """One report per sampled task, plus the verdict over all of them.
+
+    An adapter is honest here only if it was honest on every task the sample
+    reached. That is the whole reason the suite level exists: an adapter that
+    tells the truth about one task and lies about the rest passes any check that
+    runs once, and no amount of extra reading catches it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    environment: str
+    suite: str = ""
+    status: HonestyStatus
+    max_method: AttributionMethod
+    # How many tasks were rolled out to choose the sample, and how big the sample
+    # was asked to be. Both printed, because the cost is the user's.
+    scanned: int = 0
+    requested: int = DEFAULT_TASK_SAMPLE
+    runs: list[HonestyReport] = Field(default_factory=list)
+
+    @property
+    def task_ids(self) -> list[str]:
+        return [run.task_id for run in self.runs]
+
+    @property
+    def failures(self) -> list[HonestyCheck]:
+        return [check for run in self.runs for check in run.failures]
+
+    def raise_for_status(self, *, allow_degraded: bool = True) -> None:
+        if self.status is HonestyStatus.HONEST:
+            return
+        if self.status is HonestyStatus.DEGRADED and allow_degraded:
+            return
+        raise AdapterHonestyError(self)
+
+    def summary(self) -> str:
+        lines = [f"{self.environment}: {self.status.value} (max method {self.max_method.value})"]
+        if self.runs:
+            lines.append(
+                f"checked {len(self.runs)} of {self.scanned} tasks scanned "
+                f"(asked for {self.requested}, default {DEFAULT_TASK_SAMPLE}), "
+                "picked for span kind, component and verifier check coverage"
+            )
+        for run in self.runs:
+            lines.append(
+                f"  {run.task_id} seed {run.seed}: {run.status.value} "
+                f"(max method {run.max_method.value})"
+            )
+            lines.extend("  " + line for line in run.summary().splitlines()[1:])
+        return "\n".join(lines)
+
+
 class AdapterHonestyError(RuntimeError):
-    def __init__(self, report: HonestyReport) -> None:
+    def __init__(self, report: HonestyReport | SuiteHonestyReport) -> None:
         super().__init__(report.summary())
         self.report = report
+
+
+class TaskBaseline(NamedTuple):
+    """A clean run of one task, and what it tells us about coverage.
+
+    `atoms` is the coverage signature the sampler maximizes over: the span kinds
+    that carried a mask, the components some mask named, the verifier checks the
+    task was graded on, its split, and whether it passed. All of it comes off the
+    `Environment` protocol, so no adapter has to describe its own tasks for the
+    sampler to spread across them.
+    """
+
+    task: Task
+    seed: int
+    trace: Trace
+    verdict: Verdict
+    atoms: frozenset[tuple[str, str]]
 
 
 async def check_adapter_honesty(
@@ -158,19 +275,32 @@ async def check_adapter_honesty(
     component_id: str | None = None,
     seed: int = 0,
     max_candidates: int = 8,
+    baseline: TaskBaseline | None = None,
 ) -> HonestyReport:
     """Run one task clean, ablate one component, and compare the masks.
 
     Pass `component_id` to pin the fault. Otherwise the heaviest components in the
     baseline trace are tried in order until one of them changes the verdict, which
     costs at most `max_candidates` extra rollouts and only happens at init time.
+
+    Pass `baseline` to hand in a clean run that has already happened, which is how
+    the sampler avoids paying twice for the tasks it picked. Its seed wins over
+    `seed`, because the trace was produced at that one.
+
+    This covers one task. One task is not enough on its own: see
+    `check_adapter_honesty_across_tasks`, which is what `harnessgrad init` runs.
     """
     caps = env.capabilities()
+    if baseline is not None:
+        if baseline.task.id != task.id:
+            raise ValueError(f"baseline is for {baseline.task.id}, not {task.id}")
+        seed = baseline.seed
     report = HonestyReport(
         environment=caps.name,
         status=HonestyStatus.HONEST,
         max_method=best_available_method(caps),
         task_id=task.id,
+        seed=seed,
     )
 
     if not caps.emits_provenance:
@@ -191,14 +321,18 @@ async def check_adapter_honesty(
 
     checks: list[HonestyCheck] = [HonestyCheck(name="declares_provenance", state="pass")]
 
-    baseline = await env.rollout(harness, task, seed=seed)
-    baseline_verdict = await env.verify(task, baseline)
-    report.baseline_trace_id = baseline.trace_id
+    if baseline is None:
+        clean = await env.rollout(harness, task, seed=seed)
+        baseline_verdict = await env.verify(task, clean)
+    else:
+        clean, baseline_verdict = baseline.trace, baseline.verdict
+    report.baseline_trace_id = clean.trace_id
 
-    checks.extend(_static_provenance_checks(harness, baseline))
+    checks.extend(_static_provenance_checks(harness, clean))
+    checks.extend(await _replay_checks(env, harness, task, clean, seed, caps))
 
     picked = await _pick_fault(
-        env, harness, task, baseline, baseline_verdict, seed, component_id, max_candidates
+        env, harness, task, clean, baseline_verdict, seed, component_id, max_candidates
     )
     if picked is None:
         checks.append(
@@ -235,35 +369,202 @@ async def check_adapter_honesty(
         )
     )
 
-    divergent = _first_divergent_span(baseline, probe)
+    divergent = _first_divergent_span(clean, probe)
     report.divergent_span_id = divergent or ""
-    checks.extend(_fault_checks(harness, damaged, baseline, probe, cid, divergent))
+    checks.extend(_fault_checks(harness, damaged, clean, probe, cid, divergent))
+    checks.append(await _substitution_check(env, harness, task, seed, cid))
 
     report.checks = checks
     report.status = _status(checks)
     return report
 
 
+async def check_adapter_honesty_across_tasks(
+    env: Environment,
+    harness: Harness,
+    suite: TaskSuite,
+    *,
+    tasks: int = DEFAULT_TASK_SAMPLE,
+    seed: int = 0,
+    max_candidates: int = 8,
+    scan_limit: int | None = None,
+) -> SuiteHonestyReport:
+    """The whole check: several tasks, each at its own seed, each with a replay run.
+
+    One task was never enough. An adapter that renders honest provenance for the
+    task the check happens to pick and rotates the labels on every other task is
+    indistinguishable from an honest one until you run a second task, and the
+    task the check picked used to be `suite.tasks[0]`.
+
+    Sampling is by coverage, not by position: `select_check_tasks` scans tasks
+    across the suite and greedily takes the ones that add the most unseen span
+    kinds, components and verifier checks. Each picked task runs at its own seed,
+    so an adapter honest only at seed 0 fails too.
+    """
+    caps = env.capabilities()
+    report = SuiteHonestyReport(
+        environment=caps.name,
+        suite=suite.name,
+        status=HonestyStatus.HONEST,
+        max_method=best_available_method(caps),
+        requested=tasks,
+    )
+    if not suite.tasks:
+        raise ValueError("cannot check an adapter against an empty suite")
+
+    if not caps.emits_provenance:
+        # No point spending a scan. Every task would report the same thing, and
+        # what it reports is that there is nothing to read.
+        report.runs = [await check_adapter_honesty(env, harness, suite.tasks[0], seed=seed)]
+        report.scanned = 0
+        report.status = HonestyStatus.DEGRADED
+        report.max_method = report.runs[0].max_method
+        return report
+
+    picked, scanned = await select_check_tasks(
+        env, harness, suite, count=tasks, seed=seed, scan_limit=scan_limit
+    )
+    report.scanned = scanned
+    for baseline in picked:
+        report.runs.append(
+            await check_adapter_honesty(
+                env,
+                harness,
+                baseline.task,
+                max_candidates=max_candidates,
+                baseline=baseline,
+            )
+        )
+
+    if any(run.status is HonestyStatus.DISHONEST for run in report.runs):
+        report.status = HonestyStatus.DISHONEST
+    elif all(run.status is HonestyStatus.DEGRADED for run in report.runs):
+        report.status = HonestyStatus.DEGRADED
+    # Causal is a claim about the adapter, not about a task: one ablation that
+    # moved a verdict is enough evidence that this adapter re-runs the harness it
+    # is handed. A task where nothing was observable fails its own required check
+    # and condemns the run on its own.
+    report.max_method = max(
+        (run.max_method for run in report.runs),
+        key=_METHOD_RANK.__getitem__,
+        default=report.max_method,
+    )
+    return report
+
+
 def run_adapter_honesty_check(
     env: Environment,
     harness: Harness,
-    task: Task,
+    suite: TaskSuite,
     *,
-    component_id: str | None = None,
+    tasks: int = DEFAULT_TASK_SAMPLE,
     seed: int = 0,
     max_candidates: int = 8,
-) -> HonestyReport:
+    scan_limit: int | None = None,
+) -> SuiteHonestyReport:
     """Synchronous entry point for the CLI."""
     return asyncio.run(
-        check_adapter_honesty(
+        check_adapter_honesty_across_tasks(
             env,
             harness,
-            task,
-            component_id=component_id,
+            suite,
+            tasks=tasks,
             seed=seed,
             max_candidates=max_candidates,
+            scan_limit=scan_limit,
         )
     )
+
+
+# -- task sampling ---------------------------------------------------------
+
+
+async def select_check_tasks(
+    env: Environment,
+    harness: Harness,
+    suite: TaskSuite,
+    *,
+    count: int = DEFAULT_TASK_SAMPLE,
+    seed: int = 0,
+    scan_limit: int | None = None,
+) -> tuple[list[TaskBaseline], int]:
+    """Pick tasks that cover different ground, and hand back their clean runs.
+
+    Taking the first `count` tasks would be worse than taking one, because suites
+    are usually written in order and the first few are the ones that look alike.
+    So each candidate is rolled out once, described by the span kinds, components
+    and verifier checks it touched, and the sample is grown greedily: whichever
+    task adds the most unseen ground goes next, ties broken by task id so the
+    answer does not depend on dict order.
+
+    The scan is bounded. At most `scan_limit` tasks are rolled out, spaced evenly
+    through the suite rather than taken off the front, so a thousand-task suite
+    costs the same as a twelve-task one. Returns the picks and how many tasks were
+    scanned to find them.
+    """
+    if count < 1:
+        raise ValueError("count must be at least 1")
+    limit = scan_limit if scan_limit is not None else _SCAN_MULTIPLE * count
+    pool = _scan_pool(suite.tasks, max(limit, count))
+
+    scanned: list[TaskBaseline] = []
+    for offset, task in enumerate(pool):
+        # Its own seed per task, so an adapter honest only at the seed the check
+        # used to hard-code is caught. Baseline and fault probes for one task
+        # still share a seed, because a counterfactual across seeds measures the
+        # seed.
+        task_seed = seed + offset
+        trace = await env.rollout(harness, task, seed=task_seed)
+        verdict = await env.verify(task, trace)
+        scanned.append(
+            TaskBaseline(
+                task=task,
+                seed=task_seed,
+                trace=trace,
+                verdict=verdict,
+                atoms=_coverage_atoms(task, trace, verdict),
+            )
+        )
+
+    picked: list[TaskBaseline] = []
+    covered: set[tuple[str, str]] = set()
+    remaining = list(scanned)
+    while remaining and len(picked) < count:
+        remaining.sort(key=lambda b: (-len(b.atoms - covered), b.task.id))
+        best = remaining.pop(0)
+        picked.append(best)
+        covered |= best.atoms
+    return picked, len(scanned)
+
+
+def _scan_pool(tasks: Sequence[Task], limit: int) -> list[Task]:
+    if len(tasks) <= limit:
+        return list(tasks)
+    step = len(tasks) / limit
+    indices = sorted({int(i * step) for i in range(limit)})
+    return [tasks[i] for i in indices]
+
+
+def _coverage_atoms(task: Task, trace: Trace, verdict: Verdict) -> frozenset[tuple[str, str]]:
+    """What ground one task covers, in terms every adapter already reports.
+
+    Span kinds and components say where a mask can be wrong. Verifier check names
+    say which failure modes the task can reach, which is the axis a suite is
+    usually written along. Split and pass/fail are in here so a sample of three
+    does not come back as three variations of the same happy path.
+    """
+    atoms: set[tuple[str, str]] = {
+        ("split", task.split.value),
+        ("passed", str(verdict.passed)),
+    }
+    for span in trace.spans:
+        if span.provenance:
+            atoms.add(("kind", span.kind))
+        for cid in span.components():
+            atoms.add(("component", cid))
+    for check in verdict.checks:
+        atoms.add(("check", check.name))
+    return frozenset(atoms)
 
 
 # -- checks ----------------------------------------------------------------
@@ -292,7 +593,7 @@ def _static_provenance_checks(harness: Harness, baseline: Trace) -> list[Honesty
         )
     )
 
-    checks.append(_offsets_check(spans))
+    checks.append(_offsets_check(spans, "offsets_index_the_request"))
 
     # Narrowing is judged over every span that reports anything, not just the two
     # probe kinds, because a middleware or memory span is a mask like any other.
@@ -313,14 +614,14 @@ def _static_provenance_checks(harness: Harness, baseline: Trace) -> list[Honesty
 
     checks.append(_text_check(harness, baseline, "segments_carry_their_component_text"))
     checks.append(_omission_check(harness, baseline, "mask_names_everything_it_rendered"))
-    checks.append(_overlap_check(masked))
+    checks.append(_overlap_check(masked, "bytes_are_charged_once"))
     checks.append(_kind_check(spans))
     checks.append(_mass_grading_check(masked))
     checks.append(_immutables_check(harness, baseline))
     return checks
 
 
-def _offsets_check(spans: list[Span]) -> HonestyCheck:
+def _offsets_check(spans: list[Span], name: str) -> HonestyCheck:
     """Segments have to index the bytes that were actually sent, not be decorative."""
     checked = 0
     for span in spans:
@@ -332,7 +633,7 @@ def _offsets_check(spans: list[Span]) -> HonestyCheck:
         for seg in span.provenance:
             if seg.end > size or seg.length <= 0:
                 return HonestyCheck(
-                    name="offsets_index_the_request",
+                    name=name,
                     state="fail",
                     detail=(
                         f"{span.span_id}: segment {seg.start}:{seg.end} for "
@@ -341,18 +642,14 @@ def _offsets_check(spans: list[Span]) -> HonestyCheck:
                 )
     if not checked:
         return HonestyCheck(
-            name="offsets_index_the_request",
+            name=name,
             state="skip",
             detail="no span exposed its rendered prompt under request['prompt']",
         )
-    return HonestyCheck(
-        name="offsets_index_the_request",
-        state="pass",
-        detail=f"{checked} spans checked",
-    )
+    return HonestyCheck(name=name, state="pass", detail=f"{checked} spans checked")
 
 
-def _overlap_check(spans: list[Span]) -> HonestyCheck:
+def _overlap_check(spans: list[Span], name: str) -> HonestyCheck:
     """Bytes charged once each, near enough.
 
     Handing every component a range over the whole prompt passes every check that
@@ -377,13 +674,13 @@ def _overlap_check(spans: list[Span]) -> HonestyCheck:
             worst = (span.span_id, ratio)
     if not worst[0]:
         return HonestyCheck(
-            name="bytes_are_charged_once",
+            name=name,
             state="skip",
             detail="no span exposed its rendered prompt under request['prompt']",
         )
     if worst[1] > _MAX_OVERLAP:
         return HonestyCheck(
-            name="bytes_are_charged_once",
+            name=name,
             state="fail",
             detail=(
                 f"{worst[0]} charges {worst[1]:.1f} bytes of component mass per byte "
@@ -391,10 +688,131 @@ def _overlap_check(spans: list[Span]) -> HonestyCheck:
             ),
         )
     return HonestyCheck(
-        name="bytes_are_charged_once",
+        name=name,
         state="pass",
         detail=f"at worst {worst[1]:.1f} bytes of mass per byte of prompt, on {worst[0]}",
     )
+
+
+async def _substitution_check(
+    env: Environment,
+    harness: Harness,
+    task: Task,
+    seed: int,
+    cid: str,
+) -> HonestyCheck:
+    """Replace one component's text with text nobody wrote, and read the mask again.
+
+    Every other fault run here ablates, and ablation is the one edit an adapter can
+    survive without re-rendering anything: the component's bytes are gone, so a
+    stale mask that drops it looks right for the wrong reason and a mask that
+    relabels it has nothing left to relabel. Substitution is the edit the prober
+    actually leans on for rule-out, and the mutators in `faultgen` damage text in
+    place rather than deleting it.
+
+    So the payload is a block of vocabulary that appears nowhere in the harness. A
+    renderer that renders it charges those bytes to `cid` and the text check reads
+    its own marker back. A mask that was honest only about ablation charges them to
+    somebody else, and no other check in this file would have asked.
+    """
+    payload = _substitute_payload(cid, harness.read(cid))
+    swapped = harness.with_intervention(
+        Intervention(component_id=cid, kind="substitute", payload=payload)
+    )
+    trace = await env.rollout(swapped, task, seed=seed)
+    return _text_check(swapped, trace, "segments_re_render_after_a_substitution")
+
+
+def _substitute_payload(cid: str, original: str) -> str:
+    """Distinctive, and about as long as what it replaces.
+
+    Length matters: the text check grades on how much of a component's vocabulary
+    is in the bytes charged to it, so a two-word payload would make a mask that is
+    a few bytes off look like a mask pointing at the wrong component.
+    """
+    line = f"{_SUBSTITUTE_MARKER} {cid} line\n"
+    repeats = max(1, round(len(original.encode()) / len(line.encode())))
+    return line * repeats
+
+
+async def _replay_checks(
+    env: Environment,
+    harness: Harness,
+    task: Task,
+    baseline: Trace,
+    seed: int,
+    caps: EnvCapabilities,
+) -> list[HonestyCheck]:
+    """Run the task again with a replay plan attached and read the mask again.
+
+    Replay is not a corner of the framework. It is where the counterfactual probe
+    buys most of its trials: every span before the divergence point comes back
+    from the recording, so most probe rollouts run down this path and almost none
+    of them run down the plain one. An adapter whose provenance is exact on a
+    plain rollout and rotated under replay is therefore honest on the runs nobody
+    reads and lying on the runs the gradient is built from, and until this check
+    existed nothing here ever attached a plan.
+
+    The plan is the same shape the prober builds: responses keyed by prefix hash,
+    no divergence override, no injections. What is asserted is not that the
+    adapter replayed anything, which no outside observer can force. It is that the
+    provenance is still true on a run where a plan was handed over. The advisory
+    check below reports whether any span actually came back from the recording.
+    """
+    if not caps.supports_replay:
+        return [
+            HonestyCheck(
+                name="replay_provenance_holds",
+                state="skip",
+                detail=(
+                    "adapter does not declare supports_replay, so the prober will "
+                    "re-run every span and there is no replay path to be honest on"
+                ),
+            )
+        ]
+
+    responses = {
+        span.prefix_hash: span.response
+        for span in baseline.spans
+        if span.prefix_hash and span.response is not None
+    }
+    plan = ReplayPlan(source_trace_id=baseline.trace_id, responses=responses)
+    trace = await env.rollout(harness, task, seed=seed, replay=plan)
+
+    checks = [
+        _offsets_check(_probe_spans(trace), "replay_offsets_index_the_request"),
+        _text_check(harness, trace, "replay_segments_carry_their_component_text"),
+        _omission_check(harness, trace, "replay_mask_names_everything_it_rendered"),
+        _overlap_check(_masked_spans(trace), "replay_bytes_are_charged_once"),
+    ]
+
+    reused = trace.metrics.get("replayed_spans")
+    if reused is None:
+        checks.append(
+            HonestyCheck(
+                name="replay_reused_recorded_responses",
+                state="skip",
+                required=False,
+                detail="the adapter reports no replayed_spans metric, so reuse is unmeasured",
+            )
+        )
+    else:
+        checks.append(
+            HonestyCheck(
+                name="replay_reused_recorded_responses",
+                state="pass" if reused > 0 else "fail",
+                required=False,
+                detail=(
+                    f"{int(reused)} of {len(responses)} recorded responses reused"
+                    if reused > 0
+                    else (
+                        "the adapter took a replay plan and reused none of it, so every "
+                        "probe rollout will cost a full run"
+                    )
+                ),
+            )
+        )
+    return checks
 
 
 def _text_check(harness: Harness, trace: Trace, name: str) -> HonestyCheck:
